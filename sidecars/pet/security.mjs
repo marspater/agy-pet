@@ -1,5 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
-import { realpathSync, statSync } from 'node:fs';
+import { realpathSync, statSync, openSync, fstatSync, readSync, closeSync, constants } from 'node:fs';
 import { relative, isAbsolute, sep, extname } from 'node:path';
 
 const IMAGE_EXTENSIONS = new Set(['.png', '.webp', '.jpg', '.jpeg']);
@@ -45,4 +45,62 @@ export function localServiceURL(address) {
     const url = new URL('http://' + address);
     return new URL('/product.v1.ConversationService/ListConversations', url);
   } catch { return null; }
+}
+
+/** Open first; validate and read the same descriptor, with a hard byte limit.
+ * Canonical containment and O_NOFOLLOW (where available) protect against
+ * ordinary symlink escapes. A concurrently malicious ancestor directory
+ * remains outside the guarantees of portable Node filesystem APIs.
+ */
+export function readContainedFile(root, target, maxBytes) {
+  const path = within(root, target);
+  if (!path) return null;
+  let fd;
+  try {
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0));
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > maxBytes) return null;
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const buf = Buffer.alloc(Math.min(65536, maxBytes - total + 1));
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (!n) break;
+      total += n;
+      if (total > maxBytes) return null;
+      chunks.push(buf.subarray(0,n));
+    }
+    return Buffer.concat(chunks,total);
+  } catch { return null; }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
+const PROFILE_ID = /^(?:builtin|codex|hatched|custom):[a-zA-Z0-9_-]{1,128}$/;
+const CONVERSATION_ID = /^[0-9a-f-]{8,128}$/i;
+const SCENES = ['minimal','desk','garden','night'];
+const clamp = (v, fallback, min, max) => typeof v === 'number' && Number.isFinite(v) ? Math.min(max,Math.max(min,v)) : fallback;
+
+export function sanitizeProfile(raw) {
+  const p = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const old = p.seenStepCount;
+  const entries = Array.isArray(old) ? old : old && typeof old === 'object' ? Object.entries(old) : [];
+  const steps = new Map();
+  for (const pair of entries.slice(-512)) {
+    if (Array.isArray(pair) && typeof pair[0] === 'string' && CONVERSATION_ID.test(pair[0]) &&
+        Number.isSafeInteger(pair[1]) && pair[1] >= 0) steps.set(pair[0],pair[1]);
+  }
+  return {
+    activePetId: typeof p.activePetId === 'string' && PROFILE_ID.test(p.activePetId) ? p.activePetId : '',
+    scene: SCENES.includes(p.scene) ? p.scene : 'minimal',
+    xp: Math.floor(clamp(p.xp,0,0,Number.MAX_SAFE_INTEGER)),
+    affinity: clamp(p.affinity,50,0,100),
+    treatsFed: Math.floor(clamp(p.treatsFed,0,0,Number.MAX_SAFE_INTEGER)),
+    petsGiven: Math.floor(clamp(p.petsGiven,0,0,Number.MAX_SAFE_INTEGER)),
+    soundEnabled: p.soundEnabled === true,
+    showSubagents: p.showSubagents !== false,
+    overlayBackdrop: p.overlayBackdrop === true,
+    overlayAutoStart: p.overlayAutoStart === true,
+    petScale: clamp(p.petScale,1,0.6,1.65),
+    seenStepCount: [...steps],
+  };
 }

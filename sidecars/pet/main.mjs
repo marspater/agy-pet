@@ -10,7 +10,7 @@
 
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { authenticated, safeImage, imageSignature, localServiceURL, within } from './security.mjs';
+import { authenticated, safeImage, imageSignature, localServiceURL, within, readContainedFile, sanitizeProfile } from './security.mjs';
 import {
   cpSync,
   existsSync,
@@ -40,7 +40,7 @@ const UI_TOKEN = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '';
 const ENABLE_TRANSCRIPTS = process.env.AGY_PET_ENABLE_TRANSCRIPTS === '1';
 const ENABLE_AGENT_ACTIONS = process.env.AGY_PET_ENABLE_AGENT_ACTIONS === '1';
 const SHOW_SESSION_TITLES = process.env.AGY_PET_SHOW_SESSION_TITLES === '1';
-const ID_RE = /^[0-9a-f-]{8,}$/i;
+const ID_RE = /^[0-9a-f-]{8,128}$/i;
 let ACTIVE_PORT = PORT;
 
 const MIME_TYPES = {
@@ -203,33 +203,25 @@ function findBrainConvDir(conversationId) {
 }
 
 function readProfile() {
-  const file = join(getPersistentDataDir(), 'profile.json');
-  const defaults = {
-    activePetId: '', // empty => auto-pick first Codex pet if installed, else built-in 'mochi'
-    scene: 'minimal', // 'minimal' | 'desk' | 'garden' | 'night'
-    xp: 0,
-    affinity: 50,
-    treatsFed: 0,
-    petsGiven: 0,
-    soundEnabled: false,
-    showSubagents: true,
-    overlayBackdrop: false,
-    petScale: 1.0,
-    seenStepCount: {},
-  };
+  const root = getPersistentDataDir();
   try {
-    const raw = JSON.parse(readFileSync(file, 'utf8'));
-    return { ...defaults, ...raw };
-  } catch {
-    return defaults;
-  }
+    const bytes = readContainedFile(root, join(root,'profile.json'), 256 * 1024);
+    return sanitizeProfile(bytes ? JSON.parse(bytes.toString('utf8')) : {});
+  } catch { return sanitizeProfile({}); }
 }
 
 function writeProfile(profile) {
-  const file = join(getPersistentDataDir(), 'profile.json');
-  const tmp = `${file}.tmp.${process.pid}`;
-  writeFileSync(tmp, JSON.stringify(profile, null, 2), 'utf8');
-  renameSync(tmp, file);
+  const root = getPersistentDataDir();
+  const file = join(root, 'profile.json');
+  const tmp = join(root, '.profile-' + randomBytes(16).toString('hex') + '.tmp');
+  // Only persist bounded, explicitly allowed preference fields and counters.
+  const data = JSON.stringify(sanitizeProfile(profile), null, 2);
+  let created = false;
+  try {
+    writeFileSync(tmp, data, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    created = true;
+    renameSync(tmp, file);
+  } finally { if (created) try { rmSync(tmp, { force: true }); } catch {} }
 }
 
 // ---------------------------------------------------------------------------
@@ -310,11 +302,12 @@ function discoverAllPets() {
       if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
       const petDir = join(rootDir, ent.name);
       const manifestPath = join(petDir, 'pet.json');
-      if (!existsSync(manifestPath)) continue;
       let meta;
       try {
-        if (!within(petDir, manifestPath) || statSync(manifestPath).size > 64 * 1024) continue;
-        meta = JSON.parse(readFileSync(manifestPath, 'utf8'));
+        if (!within(rootDir, petDir)) continue;
+        const bytes = readContainedFile(petDir, manifestPath, 64 * 1024);
+        if (!bytes) continue;
+        meta = JSON.parse(bytes.toString('utf8'));
         if (!meta || typeof meta !== 'object' || Array.isArray(meta)) continue;
       } catch {
         continue;
@@ -916,9 +909,7 @@ function sendFocusToClient(entry, reqObj) {
   try {
     entry.res.write(`data: ${payload}\n\n`);
     reqObj.triedIds.add(entry.meta.id);
-    console.log(
-      `[agy-pet] focus req=${reqObj.reqId} target=${reqObj.conversationId.slice(0, 8)} via=sse#${entry.meta.id} tier=${entry.tier} vis=${entry.meta.visible ? 1 : 0}`
-    );
+    console.log('[agy-pet] focus delivered via SSE');
     return true;
   } catch {
     uiBridgeClients.delete(entry.res);
@@ -981,7 +972,7 @@ async function buildLiveSnapshot(convId) {
   const multi = await buildMultiSessionsState(convId, profile.showSubagents !== false);
 
   // If convId wasn't specified or another session is actively running, pick smart focus
-  let effectiveConvId = convId;
+  let effectiveConvId = typeof convId === 'string' && ID_RE.test(convId) ? convId : '';
   if (!effectiveConvId && multi.sessions.length > 0) {
     effectiveConvId = multi.sessions[0].id;
   }
@@ -1027,13 +1018,14 @@ async function buildLiveSnapshot(convId) {
 
   // Award real coding XP when new steps land in this conversation!
   if (effectiveConvId && transcript && transcript.stepCount > 0) {
-    const seenMap = profile.seenStepCount || {};
-    const hasSeen = Object.prototype.hasOwnProperty.call(seenMap, effectiveConvId);
-    const prevSteps = Number(seenMap[effectiveConvId] || 0);
+    const seenMap = new Map(profile.seenStepCount);
+    const hasSeen = seenMap.has(effectiveConvId);
+    const prevSteps = seenMap.get(effectiveConvId) || 0;
     if (!hasSeen) {
       const initDelta = trAge <= 120000 ? Math.min(12, transcript.stepCount) : 0;
       if (initDelta > 0) profile.xp = (profile.xp || 0) + initDelta * 6;
-      profile.seenStepCount = { ...seenMap, [effectiveConvId]: transcript.stepCount };
+      seenMap.set(effectiveConvId, transcript.stepCount);
+      profile.seenStepCount = [...seenMap].slice(-512);
       try {
         writeProfile(profile);
       } catch {
@@ -1042,7 +1034,8 @@ async function buildLiveSnapshot(convId) {
     } else if (transcript.stepCount > prevSteps) {
       const delta = Math.min(50, transcript.stepCount - prevSteps);
       profile.xp = (profile.xp || 0) + delta * 6;
-      profile.seenStepCount = { ...seenMap, [effectiveConvId]: transcript.stepCount };
+      seenMap.set(effectiveConvId, transcript.stepCount);
+      profile.seenStepCount = [...seenMap].slice(-512);
       try {
         writeProfile(profile);
       } catch {
@@ -1327,15 +1320,16 @@ function sendJson(res, status, obj) {
 
 function servePublic(res, relPath) {
   const safe = normalize(relPath).replace(/^(\.\.(\/|\\|$))+/, '');
-  const full = within(PUBLIC_DIR, join(PUBLIC_DIR, safe));
-  if (!full || !statSync(full).isFile()) {
+  const full = join(PUBLIC_DIR, safe);
+  const bytes = readContainedFile(PUBLIC_DIR, full, 16 * 1024 * 1024);
+  if (!bytes) {
     res.writeHead(404);
     res.end('Not found');
     return;
   }
   const ext = extname(full).toLowerCase();
   res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream', 'Cache-Control': 'no-store' });
-  res.end(readFileSync(full));
+  res.end(bytes);
 }
 
 const server = createServer(async (req, res) => {
@@ -1507,7 +1501,8 @@ const server = createServer(async (req, res) => {
       if (!discoveredSpriteMap.has(id)) discoverAllPets();
       const entry = discoveredSpriteMap.get(id);
       const safePath = entry && within(entry.rootDir, entry.dir) && safeImage(entry.dir, entry.sheetPath);
-      if (!safePath) {
+      const bytes = safePath && readContainedFile(entry.dir, safePath, 16 * 1024 * 1024);
+      if (!bytes) {
         res.writeHead(404);
         res.end('Spritesheet not found');
         return;
@@ -1517,7 +1512,7 @@ const server = createServer(async (req, res) => {
         'Content-Type': MIME_TYPES[ext] || 'image/webp',
         'Cache-Control': 'no-store',
       });
-      res.end(readFileSync(safePath));
+      res.end(bytes);
       return;
     }
 
@@ -1699,9 +1694,7 @@ const server = createServer(async (req, res) => {
               conversationId: pendingFocus.conversationId,
               parentConversationId: pendingFocus.parentConversationId,
             };
-            console.log(
-              `[agy-pet] focus req=${pendingFocus.reqId} target=${pendingFocus.conversationId.slice(0, 8)} via=poll(${bridgeId}) vis=${isVisible ? 1 : 0}`
-            );
+            console.log('[agy-pet] focus delivered via poll');
           }
         }
       }
@@ -1744,9 +1737,10 @@ const server = createServer(async (req, res) => {
         profile.affinity = Math.min(100, (profile.affinity ?? 50) + 5);
         profile.xp = (profile.xp || 0) + 8;
       } else if (action === 'select-pet' && typeof data.petId === 'string') {
-        profile.activePetId = data.petId;
+        const chosen = discoverAllPets().find(p => p.id === data.petId);
+        if (chosen) profile.activePetId = chosen.id;
       } else if (action === 'set-scene' && ['minimal', 'desk', 'garden', 'night'].includes(data.scene)) {
-        profile.scene = data.scene;
+        profile.scene = ['minimal', 'desk', 'garden', 'night'].find(scene => scene === data.scene);
         if (typeof data.enableOverlayBackdrop === 'boolean') {
           profile.overlayBackdrop = data.enableOverlayBackdrop;
         }

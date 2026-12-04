@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { authenticated, safeImage, imageSignature, localServiceURL } from '../sidecars/pet/security.mjs';
+import { authenticated, safeImage, imageSignature, localServiceURL, readContainedFile, sanitizeProfile } from '../sidecars/pet/security.mjs';
 const request = (method, headers = {}) => ({ method, headers });
 const url = (path) => new URL(path, 'http://127.0.0.1:1234');
 test('missing token fails closed; only matching header authorizes mutations', () => {
@@ -46,4 +46,32 @@ test('credentials may target only numeric loopback and explicit port', () => {
   assert.equal(localServiceURL('127.0.0.1:3456').hostname,'127.0.0.1');
   assert.equal(localServiceURL('[::1]:3456').hostname,'[::1]');
   for (const v of ['example.com:80','localhost:80','127.0.0.1:99999','127.0.0.1:80@other.test','127.0.0.1:80/path','127.0.0.1','127.0.0.1:80?x=1']) assert.equal(localServiceURL(v),null);
+});
+
+test('descriptor reader bounds file bytes and rejects directory and outside root', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-read-'));
+  try {
+    const root=join(dir,'root'); mkdirSync(root);
+    const file=join(root,'asset.txt'); writeFileSync(file,'hello');
+    const outside=join(dir,'outside.txt');writeFileSync(outside,'private');
+    assert.equal(readContainedFile(root,file,5).toString(),'hello');
+    assert.equal(readContainedFile(root,file,4),null);
+    assert.equal(readContainedFile(root,root,100),null);
+    assert.equal(readContainedFile(root,outside,100),null);
+    if(process.platform!=='win32'){
+      const link=join(root,'link.txt');symlinkSync(outside,link);
+      assert.equal(readContainedFile(root,link,100),null);
+    }
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+test('profile has fixed schema, rejects arbitrary keys and migrates legacy counters',()=>{
+  const profile=sanitizeProfile(JSON.parse('{"__proto__":{"bad":true},"activePetId":"../../secret","scene":"<script>","xp":-3,"petScale":999,"unknown":"secret","seenStepCount":{"11111111-2222-3333-4444-555555555555":4,"__proto__":9,"constructor":10}}'));
+  assert.equal(profile.activePetId,'');
+  assert.equal(profile.scene,'minimal');
+  assert.equal(profile.xp,0);
+  assert.equal(profile.petScale,1.65);
+  assert.equal(Object.hasOwn(profile,'unknown'),false);
+  assert.equal(Object.hasOwn(profile,'__proto__'),false);
+  assert.deepEqual(profile.seenStepCount,[['11111111-2222-3333-4444-555555555555',4]]);
+  assert.deepEqual(sanitizeProfile(profile),profile);
 });

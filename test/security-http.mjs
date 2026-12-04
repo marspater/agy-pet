@@ -106,3 +106,12 @@ test('native overlay document uses isolated preload and restrictive CSP', async(
     assert.ok(!hostPage.headers.get('content-security-policy').includes('frame-ancestors'));
   });
 });
+
+test('invalid pet selection and conversation keys do not persist arbitrary fields',async()=>{
+  await isolatedBackend('test-only-token',async base=>{
+    const headers={'X-Sidecar-Token':'test-only-token','Content-Type':'application/json'};
+    const state=await (await fetch(base+'/api/interact',{method:'POST',headers,body:JSON.stringify({action:'select-pet',petId:'../../secret',conversationId:'__proto__'})})).json();
+    assert.ok(state.pets.some(p=>p.id===state.profile.activePetId));
+    assert.notEqual(state.conversationId,'__proto__');
+  });
+});
