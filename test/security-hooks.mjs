@@ -12,7 +12,7 @@ const command = config['agy-pet-lifecycle'].SessionStart[0].command;
 const match = /^node -e "(.*)"$/.exec(command);
 assert.ok(match);
 // The manifest wraps JS in double quotes for the host shell. Execute the decoded JS directly.
-const source = match[1].replace(/\\\\/g, '\\').replace(/\\"/g, '"');
+const source = match[1].replace(/\\([\\"])/g, (_, escaped) => escaped);
 const input = JSON.stringify({ conversationId:'11111111-2222-3333-4444-555555555555',hookEventName:'SessionStart' });
 function fixture(fn) {
   const dir = mkdtempSync(join(tmpdir(), 'agy-hook-'));
