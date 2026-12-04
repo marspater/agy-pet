@@ -105,6 +105,8 @@ try {
   });
 
   const headers = { 'X-Sidecar-Token': token, 'Content-Type': 'application/json' };
+  const readToken = (await (await fetch(baseUrl+'/api/read-token',{headers})).json()).token;
+  assert.match(readToken,/^[0-9a-f]{64}$/);
 
   try {
     // Health & public assets
@@ -137,7 +139,7 @@ try {
     // Check Codex pet serving if discovered on host
     const codexPet = snap.pets.find((p) => p.source === 'codex');
     if (codexPet) {
-      const sheetRes = await fetch(`${baseUrl}${codexPet.sheetUrl}&token=${encodeURIComponent(token)}`);
+      const sheetRes = await fetch(`${baseUrl}${codexPet.sheetUrl}&token=${encodeURIComponent(readToken)}`);
       assert.equal(sheetRes.status, 200);
       const buf = Buffer.from(await sheetRes.arrayBuffer());
       assert.ok(buf.length > 1024, 'Codex spritesheet should be non-empty');
@@ -226,7 +228,7 @@ try {
     assert.equal(uploadedPet.deletable, true);
     assert.equal(uploadSnap.profile.activePetId, uploadedPet.id);
 
-    const uploadedSheetRes = await fetch(`${baseUrl}${uploadedPet.sheetUrl}&token=${encodeURIComponent(token)}`);
+    const uploadedSheetRes = await fetch(`${baseUrl}${uploadedPet.sheetUrl}&token=${encodeURIComponent(readToken)}`);
     assert.equal(uploadedSheetRes.status, 200);
     assert.match(uploadedSheetRes.headers.get('content-type') || '', /image\/png/i);
     const uploadedBuf = Buffer.from(await uploadedSheetRes.arrayBuffer());
@@ -263,14 +265,14 @@ try {
     const ac1 = new AbortController();
     const ac2 = new AbortController();
     const sseVisible = await fetch(
-      `${baseUrl}/api/ui/events?bridgeId=vis1&visible=1&pageVisible=1&conversationId=${testConvId}&token=${encodeURIComponent(token)}`,
+      `${baseUrl}/api/ui/events?bridgeId=vis1&visible=1&pageVisible=1&conversationId=${testConvId}&token=${encodeURIComponent(readToken)}`,
       { signal: ac1.signal }
     );
     assert.equal(sseVisible.status, 200);
     // Connect hidden client AFTER visible client so its timestamp is newer
     await new Promise((r) => setTimeout(r, 25));
     const sseHidden = await fetch(
-      `${baseUrl}/api/ui/events?bridgeId=hid2&visible=0&pageVisible=1&conversationId=other&token=${encodeURIComponent(token)}`,
+      `${baseUrl}/api/ui/events?bridgeId=hid2&visible=0&pageVisible=1&conversationId=other&token=${encodeURIComponent(readToken)}`,
       { signal: ac2.signal }
     );
     assert.equal(sseHidden.status, 200);

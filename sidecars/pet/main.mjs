@@ -10,7 +10,7 @@
 
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { authenticated, safeImage, imageSignature, localServiceURL, within, readContainedFile, sanitizeProfile } from './security.mjs';
+import { authenticated, safeImage, imageSignature, localServiceURL, within, readContainedFile, readContainedSnapshot, sanitizeProfile, validAgentInput, validProjectId } from './security.mjs';
 import {
   cpSync,
   existsSync,
@@ -22,11 +22,12 @@ import {
   renameSync,
   rmSync,
   statSync,
+  realpathSync,
   writeFileSync,
 } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, extname, join, normalize, resolve } from 'node:path';
+import { basename, dirname, extname, join, normalize, resolve, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -40,6 +41,8 @@ const UI_TOKEN = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '';
 const ENABLE_TRANSCRIPTS = process.env.AGY_PET_ENABLE_TRANSCRIPTS === '1';
 const ENABLE_AGENT_ACTIONS = process.env.AGY_PET_ENABLE_AGENT_ACTIONS === '1';
 const SHOW_SESSION_TITLES = process.env.AGY_PET_SHOW_SESSION_TITLES === '1';
+const ENABLE_HOST_SDK = process.env.AGY_PET_ENABLE_HOST_SDK === '1';
+const HOST_READ_TOKEN = randomBytes(32).toString('hex');
 const ID_RE = /^[0-9a-f-]{8,128}$/i;
 let ACTIVE_PORT = PORT;
 
@@ -61,21 +64,11 @@ const MIME_TYPES = {
 // Load official sidecar_sdk preload.js (with standalone browser fallback)
 // ---------------------------------------------------------------------------
 function loadPreloadJs() {
-  const candidates = [];
-  try {
-    candidates.push(fileURLToPath(import.meta.resolve('sidecar_sdk/preload.js')));
-  } catch {
-    // standalone mode
-  }
-  candidates.push(join(HOME_DIR, '.gemini', 'config', 'node_modules', 'sidecar_sdk', 'preload.js'));
-  for (const p of candidates) {
-    if (p && existsSync(p)) {
-      try {
-        return readFileSync(p, 'utf8');
-      } catch {
-        // continue
-      }
-    }
+  if (ENABLE_HOST_SDK) {
+    // Opt-in only. Do not resolve packages from a project or NODE_PATH.
+    const root = join(HOME_DIR, '.gemini', 'config', 'node_modules', 'sidecar_sdk');
+    const bytes = readContainedFile(root, join(root, 'preload.js'), 1024 * 1024);
+    if (bytes) return bytes.toString('utf8');
   }
   return localPreloadJs();
 }
@@ -98,7 +91,7 @@ function localPreloadJs() {
     async getWorkspaceUris() { return []; },
     onWorkspaceChange() { return () => {}; },
     agent: { async sendMessage() { return {}; }, async startConversation() { return {}; }, async getConversationMetadata() { return {}; } },
-    ui: { toggleAuxPane() {}, toggleConversation() {}, addArtifactComment() {} },
+    ui: {},
     auth: { requestCredentialRefresh() {} }
   };
 })();`;
@@ -106,6 +99,7 @@ function localPreloadJs() {
 
 const PRELOAD_JS = loadPreloadJs();
 const OVERLAY_PRELOAD_JS = localPreloadJs();
+const PASSIVE_CSP = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'";
 
 // ---------------------------------------------------------------------------
 // Data directories & persistent pet profile store
@@ -196,8 +190,9 @@ function resolveAppDataDirs() {
 function findBrainConvDir(conversationId) {
   if (!conversationId || !ID_RE.test(conversationId)) return null;
   for (const appData of resolveAppDataDirs()) {
-    const candidate = join(appData, 'brain', conversationId);
-    if (existsSync(candidate)) return candidate;
+    const brain = join(appData, 'brain');
+    const candidate = within(brain, join(brain, conversationId));
+    if (candidate) return candidate;
   }
   return null;
 }
@@ -390,19 +385,12 @@ function parseTranscriptState(convId) {
   const brainDir = findBrainConvDir(convId);
   if (!brainDir) return null;
   const tp = join(brainDir, '.system_generated', 'logs', 'transcript.jsonl');
-  if (!existsSync(tp)) return null;
-
-  let st;
-  try {
-    st = statSync(tp);
-    if (!st.isFile() || st.size > 16 * 1024 * 1024 || !within(brainDir, tp)) return null;
-  } catch {
-    return null;
-  }
+  // Use one opened file for both metadata and bounded content.
+  const snapshot = readContainedSnapshot(brainDir, tp, 16 * 1024 * 1024);
+  if (!snapshot) return null;
+  const { bytes, stat: st } = snapshot;
   const cached = transcriptCache.get(convId);
-  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-    return cached.parsed;
-  }
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached.parsed;
 
   let mood = 'idle';
   let activity = '';
@@ -416,7 +404,7 @@ function parseTranscriptState(convId) {
   const subagents = new Map(); // subConvId -> { conversationId, role, typeName }
 
   try {
-    const raw = readFileSync(tp, 'utf8');
+    const raw = bytes.toString('utf8');
     const lines = raw.split('\n');
     let lastStep = null;
 
@@ -476,7 +464,7 @@ function parseTranscriptState(convId) {
             mood = 'waiting';
             activity = 'Waiting for your answer...';
           } else {
-            mood = ageMs > 45000 ? 'waiting' : classifyToolMood(lastTc.name);
+            mood = ageMs > 45000 ? 'waiting' : classifyToolMood(lastTc?.name);
             activity = shortToolLabel(lastTc?.name);
           }
         } else if (lastStep.status === 'RUNNING' || ageMs < 6000) {
@@ -510,9 +498,10 @@ function parseTranscriptState(convId) {
 
   // Also check native swarm roster if present!
   const swarmMembersPath = join(brainDir, '.system_generated', 'swarm', 'members.json');
-  if (existsSync(swarmMembersPath)) {
+  {
     try {
-      const swarm = JSON.parse(readFileSync(swarmMembersPath, 'utf8'));
+      const roster = readContainedFile(brainDir, swarmMembersPath, 256 * 1024);
+      const swarm = roster ? JSON.parse(roster.toString('utf8')) : {};
       const members = swarm?.members || {};
       for (const info of Object.values(members)) {
         if (!info?.conversation_id || !ID_RE.test(info.conversation_id) || info.conversation_id === convId || info.killed) continue;
@@ -551,9 +540,10 @@ function readLatestHookState(convId) {
   let best = null;
   for (const dir of getHookDataDirs()) {
     const file = join(dir, 'hook_state.json');
-    if (!existsSync(file)) continue;
     try {
-      const store = JSON.parse(readFileSync(file, 'utf8'));
+      const bytes = readContainedFile(dir, file, 256 * 1024);
+      if (!bytes) continue;
+      const store = JSON.parse(bytes.toString('utf8'));
       const rec = store?.conversations?.[convId];
       if (rec && (!best || (rec.updatedAt || 0) > (best.updatedAt || 0))) {
         best = rec;
@@ -569,9 +559,10 @@ function readAllHookStates() {
   const merged = new Map();
   for (const dir of getHookDataDirs()) {
     const file = join(dir, 'hook_state.json');
-    if (!existsSync(file)) continue;
     try {
-      const store = JSON.parse(readFileSync(file, 'utf8'));
+      const bytes = readContainedFile(dir, file, 256 * 1024);
+      if (!bytes) continue;
+      const store = JSON.parse(bytes.toString('utf8'));
       for (const [cid, rec] of Object.entries(store?.conversations || {})) {
         if (!ID_RE.test(cid) || !rec) continue;
         const prev = merged.get(cid);
@@ -611,22 +602,31 @@ async function fetchLsConversations() {
   if (!serviceURL || !csrf) return [];
 
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 900);
-    const res = await fetch(serviceURL, {
-      redirect: 'error',
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Connect-Protocol-Version': '1',
-        'x-antigravity-csrf-token': csrf,
-      },
-      body: JSON.stringify({ pageSize: 12, includeArchived: false }),
-      signal: ctrl.signal,
+    const payload = JSON.stringify({ pageSize: 12, includeArchived: false });
+    const data = await new Promise((resolveData, rejectData) => {
+      const req = httpRequest(serviceURL, { method: 'POST', agent: false, headers: {
+        'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload),
+        'Connect-Protocol-Version': '1', 'x-antigravity-csrf-token': csrf,
+      } }, res => {
+        if (res.statusCode !== 200) { res.destroy(); rejectData(new Error('Local service rejected request')); return; }
+        let total = 0;
+        const chunks = [];
+        res.on('data', chunk => {
+          total += chunk.length;
+          if (total > 1024 * 1024) { req.destroy(new Error('Local response too large')); return; }
+          chunks.push(chunk);
+        });
+        res.on('error', rejectData);
+        res.on('end', () => {
+          try { resolveData(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+          catch (err) { rejectData(err); }
+        });
+      });
+      const timer = setTimeout(() => req.destroy(new Error('Local service timeout')), 900);
+      req.on('close', () => clearTimeout(timer));
+      req.on('error', rejectData);
+      req.end(payload);
     });
-    clearTimeout(timer);
-    if (!res.ok) return lsConvCache.list;
-    const data = await res.json();
     const convs = (Array.isArray(data?.conversations) ? data.conversations : []).filter(c => typeof c?.id === 'string' && ID_RE.test(c.id)).slice(0, 12).map(c => ({
       id: c.id,
       annotations: { title: SHOW_SESSION_TITLES ? String(c.annotations?.title || '').slice(0, 160) : '' },
@@ -1094,9 +1094,10 @@ function resolveActiveConversationId() {
   const recs = [];
   for (const dir of getHookDataDirs()) {
     const file = join(dir, 'hook_state.json');
-    if (!existsSync(file)) continue;
     try {
-      const store = JSON.parse(readFileSync(file, 'utf8'));
+      const bytes = readContainedFile(dir, file, 256 * 1024);
+      if (!bytes) continue;
+      const store = JSON.parse(bytes.toString('utf8'));
       for (const [cid, rec] of Object.entries(store?.conversations || {})) {
         if (!ID_RE.test(cid)) continue;
         recs.push({ cid, updatedAt: Number(rec?.updatedAt || 0) });
@@ -1156,6 +1157,7 @@ const OVERLAY_DIR = resolve(__dirname, '..', '..', 'native', 'macos');
 const OVERLAY_SWIFT = join(OVERLAY_DIR, 'PetOverlay.swift');
 let overlayChild = null;
 let overlayToken = '';
+let overlayReadToken = '';
 let overlayBuildDir = null;
 
 function isOverlayRunning() {
@@ -1228,10 +1230,11 @@ function startOverlay(lang = 'zh') {
   );
   overlayChild = child;
   overlayToken = token;
+  overlayReadToken = randomBytes(32).toString('hex');
   overlayBuildDir = build.dir;
   const cleanup = () => {
     cleanOverlayBuild(build.dir);
-    if (overlayChild === child) { overlayChild = null; overlayToken = ''; overlayBuildDir = null; }
+    if (overlayChild === child) { overlayChild = null; overlayToken = ''; overlayReadToken = ''; overlayBuildDir = null; }
   };
   child.once('exit', cleanup);
   child.once('error', cleanup);
@@ -1250,6 +1253,7 @@ function stopOverlay(persistOff = true) {
     overlayChild = null;
   }
   overlayToken = '';
+  overlayReadToken = '';
   cleanOverlayBuild(overlayBuildDir);
   overlayBuildDir = null;
   if (persistOff) {
@@ -1269,11 +1273,18 @@ process.on('SIGINT', () => { stopOverlay(false); process.exit(0); });
 // ---------------------------------------------------------------------------
 function execAgentApi(args, { projectId } = {}) {
   if (!ENABLE_AGENT_ACTIONS) throw new Error('Agent actions disabled');
-  const env = { ...process.env };
-  if (projectId) env.ANTIGRAVITY_PROJECT_ID = projectId;
+  if (!validProjectId(projectId)) throw new Error('Invalid project ID');
   const exe = process.env.ANTIGRAVITY_AGENTAPI_EXE;
-  const file = exe || 'agentapi';
-  const execArgs = exe ? ['agentapi', ...args] : args;
+  if (!exe || !isAbsolute(exe)) throw new Error('Explicit absolute host AgentAPI executable required');
+  const file = realpathSync(exe);
+  if (!statSync(file).isFile()) throw new Error('Invalid host AgentAPI executable');
+  const env = nativeEnvironment();
+  // Host-provided Antigravity configuration is trusted only for explicit agent opt-in.
+  for (const [key,value] of Object.entries(process.env)) {
+    if (/^ANTIGRAVITY_[A-Z0-9_]+$/.test(key) && value !== undefined) env[key] = value;
+  }
+  if (projectId) env.ANTIGRAVITY_PROJECT_ID = projectId;
+  const execArgs = ['agentapi', ...args];
   const out = execFileSync(file, execArgs, { encoding: 'utf8', env, timeout: 15000, maxBuffer: 1024 * 1024 }).trim();
   if (!out) return {};
   try {
@@ -1288,7 +1299,9 @@ function execAgentApi(args, { projectId } = {}) {
 // ---------------------------------------------------------------------------
 function validateToken(req, url) {
   return authenticated(req, url, UI_TOKEN) ||
-    Boolean(overlayToken && authenticated(req, url, overlayToken));
+    Boolean(overlayToken && authenticated(req, url, overlayToken)) ||
+    Boolean(UI_TOKEN.trim() && authenticated(req, url, HOST_READ_TOKEN, true)) ||
+    Boolean(overlayReadToken && url.pathname === '/api/pets/sheet' && authenticated(req, url, overlayReadToken, true));
 }
 
 function readJsonBody(req) {
@@ -1357,10 +1370,15 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
       if (url.searchParams.get('overlay') === '1') {
         // Native overlay has no host SDK or external network dependencies.
-        res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; frame-ancestors 'none'");
+        res.setHeader('Content-Security-Policy', PASSIVE_CSP + "; frame-ancestors 'none'");
+        const page = readContainedFile(PUBLIC_DIR, join(PUBLIC_DIR,'index.html'), 256 * 1024);
+        if (!page) { sendJson(res, 404, { error: 'Page unavailable' }); return; }
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.end(readFileSync(join(PUBLIC_DIR, 'index.html'), 'utf8').replace('src=\"/preload.js\"', 'src=\"/overlay-preload.js\"'));
-      } else servePublic(res, 'index.html');
+        res.end(page.toString('utf8').replace('src="/preload.js"', 'src="/overlay-preload.js"'));
+      } else {
+        if (!ENABLE_HOST_SDK) res.setHeader('Content-Security-Policy', PASSIVE_CSP);
+        servePublic(res, 'index.html');
+      }
       return;
     }
 
@@ -1388,6 +1406,12 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === 'GET' && pathname === '/api/read-token') {
+      // A scoped token may never mint another token; this route requires full header auth.
+      sendJson(res, 200, { token: authenticated(req, url, UI_TOKEN) ? HOST_READ_TOKEN : overlayReadToken });
+      return;
+    }
+
     // Backend policy applies to both native UI and SDK compatibility endpoints.
     if (!ENABLE_AGENT_ACTIONS && req.method === 'POST' && (
       pathname.startsWith('/_sidecar/') || pathname === '/api/sessions/reply' || pathname === '/api/sessions/new'
@@ -1399,6 +1423,7 @@ const server = createServer(async (req, res) => {
     // Built-in /_sidecar/* routes
     if (req.method === 'POST' && pathname === '/_sidecar/get-conversation-metadata') {
       const data = await readJsonBody(req);
+      if (typeof data.conversationId !== 'string' || !ID_RE.test(data.conversationId)) { sendJson(res, 400, { error: 'Invalid conversation ID' }); return; }
       const result = execAgentApi(['get-conversation-metadata', data.conversationId]);
       // Do not return raw metadata or transcript content to the pet UI.
       sendJson(res, 200, { conversationId: String(data.conversationId || ''), available: Boolean(result) });
@@ -1406,6 +1431,7 @@ const server = createServer(async (req, res) => {
     }
     if (req.method === 'POST' && pathname === '/_sidecar/send-message') {
       const data = await readJsonBody(req);
+      if (typeof data.conversationId !== 'string' || !ID_RE.test(data.conversationId) || !validAgentInput(data.message) || !validProjectId(data.projectId) || (data.title && !validAgentInput(data.title,80))) { sendJson(res, 400, { error: 'Invalid agent input' }); return; }
       const args = ['send-message'];
       if (data.title) args.push('--title', data.title);
       args.push(data.conversationId, data.message);
@@ -1415,7 +1441,9 @@ const server = createServer(async (req, res) => {
     }
     if (req.method === 'POST' && pathname === '/_sidecar/new-conversation') {
       const data = await readJsonBody(req);
-      execAgentApi(['new-conversation', '--model', data.model || 'flash', data.message], { projectId: data.projectId });
+      const model = data.model || 'flash';
+      if (typeof model !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(model) || !validAgentInput(data.message) || !validProjectId(data.projectId)) { sendJson(res, 400, { error: 'Invalid agent input' }); return; }
+      execAgentApi(['new-conversation', '--model', model, data.message], { projectId: data.projectId });
       sendJson(res, 200, { ok: true });
       return;
     }
@@ -1502,7 +1530,7 @@ const server = createServer(async (req, res) => {
       const entry = discoveredSpriteMap.get(id);
       const safePath = entry && within(entry.rootDir, entry.dir) && safeImage(entry.dir, entry.sheetPath);
       const bytes = safePath && readContainedFile(entry.dir, safePath, 16 * 1024 * 1024);
-      if (!bytes) {
+      if (!bytes || !imageSignature(bytes, extname(safePath).slice(1).toLowerCase())) {
         res.writeHead(404);
         res.end('Spritesheet not found');
         return;
@@ -1633,7 +1661,7 @@ const server = createServer(async (req, res) => {
       const targetId = String(data.conversationId || '').trim();
       const message = String(data.message || '').trim();
       const projectId = String(data.projectId || '').trim();
-      if (!targetId || !message) {
+      if (!ID_RE.test(targetId) || !validAgentInput(message) || !validProjectId(projectId)) {
         sendJson(res, 400, { error: 'Missing conversationId or message' });
         return;
       }
@@ -1653,8 +1681,8 @@ const server = createServer(async (req, res) => {
       const projectId = String(data.projectId || '').trim();
       const title = String(data.title || '').trim();
       const model = String(data.model || '').trim();
-      if (!message) {
-        sendJson(res, 400, { error: 'Missing message' });
+      if (!validAgentInput(message) || !validProjectId(projectId) || (title && !validAgentInput(title,80)) || (model && !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(model))) {
+        sendJson(res, 400, { error: 'Invalid agent input' });
         return;
       }
       const args = ['new-conversation'];

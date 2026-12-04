@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { authenticated, safeImage, imageSignature, localServiceURL, readContainedFile, sanitizeProfile } from '../sidecars/pet/security.mjs';
+import { authenticated, safeImage, imageSignature, localServiceURL, readContainedFile, readContainedSnapshot, sanitizeProfile, validAgentInput, validProjectId } from '../sidecars/pet/security.mjs';
 const request = (method, headers = {}) => ({ method, headers });
 const url = (path) => new URL(path, 'http://127.0.0.1:1234');
 test('missing token fails closed; only matching header authorizes mutations', () => {
@@ -13,7 +13,12 @@ test('missing token fails closed; only matching header authorizes mutations', ()
   assert.equal(authenticated(request('POST', {'x-sidecar-token':'abc'}), url('/api/interact'), 'abc'), true);
 });
 test('only image and SSE GET routes accept query token', () => {
-  for (const p of ['/api/pets/sheet','/api/ui/events']) assert.equal(authenticated(request('GET'), url(p+'?token=abc'), 'abc'), true);
+  for (const p of ['/api/pets/sheet','/api/ui/events']) {
+    assert.equal(authenticated(request('GET'), url(p+'?token=abc'), 'abc'), false);
+    assert.equal(authenticated(request('GET'), url(p+'?token=abc'), 'abc', true), true);
+  }
+  assert.equal(authenticated(request('POST',{'x-sidecar-token':'abc'}),url('/api/interact'),'abc',true),false);
+  assert.equal(authenticated(request('GET',{'x-sidecar-token':'abc'}),url('/api/state'),'abc',true),false);
   assert.equal(authenticated(request('GET'), url('/api/state?token=abc'), 'abc'), false);
   assert.equal(authenticated(request('GET', {'x-sidecar-token':'bad'}), url('/api/pets/sheet?token=abc'), 'abc'), false);
 });
@@ -74,4 +79,16 @@ test('profile has fixed schema, rejects arbitrary keys and migrates legacy count
   assert.equal(Object.hasOwn(profile,'__proto__'),false);
   assert.deepEqual(profile.seenStepCount,[['11111111-2222-3333-4444-555555555555',4]]);
   assert.deepEqual(sanitizeProfile(profile),profile);
+});
+
+test('agent input rejects option injection, NUL and oversized arguments',()=>{
+  for(const value of ['--help',' -x','\0','a'.repeat(16001),null]) assert.equal(validAgentInput(value),false);
+  assert.equal(validAgentInput('Hello pet'),true);
+  assert.equal(validProjectId('project-1'),true);
+  assert.equal(validProjectId('../escape'),false);
+});
+test('descriptor snapshot provides bytes and metadata together',()=>{
+  const dir=mkdtempSync(join(tmpdir(),'agy-snapshot-'));
+  try{const file=join(dir,'a');writeFileSync(file,'abc');const result=readContainedSnapshot(dir,file,3);
+  assert.equal(result.bytes.toString(),'abc');assert.equal(result.stat.size,3);}finally{rmSync(dir,{recursive:true,force:true});}
 });
