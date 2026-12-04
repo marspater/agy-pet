@@ -313,7 +313,9 @@ function discoverAllPets() {
       if (!existsSync(manifestPath)) continue;
       let meta;
       try {
+        if (!within(petDir, manifestPath) || statSync(manifestPath).size > 64 * 1024) continue;
         meta = JSON.parse(readFileSync(manifestPath, 'utf8'));
+        if (!meta || typeof meta !== 'object' || Array.isArray(meta)) continue;
       } catch {
         continue;
       }
@@ -400,6 +402,7 @@ function parseTranscriptState(convId) {
   let st;
   try {
     st = statSync(tp);
+    if (!st.isFile() || st.size > 16 * 1024 * 1024 || !within(brainDir, tp)) return null;
   } catch {
     return null;
   }
@@ -1336,7 +1339,9 @@ function servePublic(res, relPath) {
 }
 
 const server = createServer(async (req, res) => {
-  const url = new URL(req.url || '/', `http://${BIND_HOST}:${ACTIVE_PORT || 80}`);
+  let url;
+  try { url = new URL(req.url || '/', `http://${BIND_HOST}:${ACTIVE_PORT || 80}`); }
+  catch { sendJson(res, 400, { error: 'Invalid request URL' }); return; }
   const pathname = url.pathname;
 
   res.setHeader('Referrer-Policy', 'no-referrer');
@@ -1637,7 +1642,7 @@ const server = createServer(async (req, res) => {
         sendJson(res, 400, { error: 'Missing conversationId or message' });
         return;
       }
-      const result = execAgentApi(['send-message', targetId, message], { projectId: projectId || undefined });
+      execAgentApi(['send-message', targetId, message], { projectId: projectId || undefined });
       // Invalidate LS cache & optimistically mark running so UI updates immediately
       lsConvCache.ts = 0;
       const prev = prevSessionSnapshot.get(targetId);
@@ -1661,7 +1666,7 @@ const server = createServer(async (req, res) => {
       if (model && /^[a-zA-Z0-9._-]+$/.test(model)) args.push(`--model=${model}`);
       if (title) args.push(`--title=${title.slice(0, 80)}`);
       args.push(message);
-      const result = execAgentApi(args, { projectId: projectId || undefined });
+      execAgentApi(args, { projectId: projectId || undefined });
       lsConvCache.ts = 0;
       sendJson(res, 200, { ok: true });
       return;
