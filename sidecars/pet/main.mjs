@@ -15,6 +15,8 @@ import {
   cpSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
+  chmodSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -23,7 +25,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -75,17 +77,23 @@ function loadPreloadJs() {
       }
     }
   }
+  return localPreloadJs();
+}
+
+function localPreloadJs() {
   return `(function(){
   const params = new URLSearchParams(location.search);
-  const token = params.get('token') || '';
+  const token = window.__AGY_OVERLAY_TOKEN || params.get('token') || '';
   const conversationId = params.get('conversationId') || '';
   window.sidecar = {
     conversationId,
     fetch(url, opts = {}) {
+      const target = new URL(url, location.href);
+      if (target.origin !== location.origin) throw new Error('Cross-origin request rejected');
       const headers = new Headers(opts.headers || {});
       if (!headers.has('Content-Type') && opts.body) headers.set('Content-Type', 'application/json');
       if (token) headers.set('X-Sidecar-Token', token);
-      return fetch(url, { ...opts, headers });
+      return fetch(target, { ...opts, headers, redirect: 'error' });
     },
     async getWorkspaceUris() { return []; },
     onWorkspaceChange() { return () => {}; },
@@ -97,6 +105,7 @@ function loadPreloadJs() {
 }
 
 const PRELOAD_JS = loadPreloadJs();
+const OVERLAY_PRELOAD_JS = localPreloadJs();
 
 // ---------------------------------------------------------------------------
 // Data directories & persistent pet profile store
@@ -1149,53 +1158,52 @@ function resolveActiveConversationId() {
 // ---------------------------------------------------------------------------
 const OVERLAY_DIR = resolve(__dirname, '..', '..', 'native', 'macos');
 const OVERLAY_SWIFT = join(OVERLAY_DIR, 'PetOverlay.swift');
-const OVERLAY_BIN = join(OVERLAY_DIR, 'agy-pet-overlay');
 let overlayChild = null;
+let overlayToken = '';
+let overlayBuildDir = null;
 
 function isOverlayRunning() {
   return Boolean(overlayChild && overlayChild.exitCode === null && !overlayChild.killed);
 }
 
-function ensureOverlayBinary() {
-  if (process.platform !== 'darwin') return null;
-  if (existsSync(OVERLAY_BIN)) {
-    try {
-      const binStat = statSync(OVERLAY_BIN);
-      const srcStat = existsSync(OVERLAY_SWIFT) ? statSync(OVERLAY_SWIFT) : null;
-      if (!srcStat || binStat.mtimeMs >= srcStat.mtimeMs) return OVERLAY_BIN;
-    } catch {
-      return OVERLAY_BIN;
-    }
+function cleanOverlayBuild(dir) {
+  if (dir) try { rmSync(dir, { recursive: true, force: true }); } catch {}
+}
+
+function nativeEnvironment() {
+  // Do not pass host credentials, API tokens, NODE_OPTIONS or loader overrides.
+  const env = { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' };
+  for (const key of ['HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'USER', 'LOGNAME']) {
+    if (process.env[key]) env[key] = process.env[key];
   }
-  if (!existsSync(OVERLAY_SWIFT)) return null;
+  return env;
+}
+
+function ensureOverlayBinary() {
+  if (process.platform !== 'darwin' || !existsSync(OVERLAY_SWIFT)) return null;
+  let dir;
   try {
-    execFileSync(
-      'swiftc',
-      [
-        '-O',
-        OVERLAY_SWIFT,
-        '-o',
-        OVERLAY_BIN,
-        '-framework',
-        'AppKit',
-        '-framework',
-        'WebKit',
-        '-framework',
-        'CoreGraphics',
-        '-framework',
-        'Carbon',
-      ],
-      { stdio: 'ignore', timeout: 45000 }
-    );
-    return existsSync(OVERLAY_BIN) ? OVERLAY_BIN : null;
+    dir = mkdtempSync(join(tmpdir(), 'agy-pet-overlay-'));
+    chmodSync(dir, 0o700);
+    // Always compile audited source; never execute a cached checkout binary.
+    const bin = join(dir, 'agy-pet-overlay');
+    execFileSync('/usr/bin/swiftc', [
+      '-O', OVERLAY_SWIFT, '-o', bin,
+      '-framework', 'AppKit', '-framework', 'WebKit',
+      '-framework', 'CoreGraphics', '-framework', 'Carbon',
+    ], { env: nativeEnvironment(), stdio: 'ignore', timeout: 45000 });
+    if (!statSync(bin).isFile()) throw new Error('Invalid overlay output');
+    chmodSync(bin, 0o700);
+    return { bin, dir };
   } catch {
+    cleanOverlayBuild(dir);
     return null;
   }
 }
 
 function getOverlayStatus() {
   return {
-    supported: process.platform === 'darwin' && (existsSync(OVERLAY_BIN) || existsSync(OVERLAY_SWIFT)),
+    supported: process.platform === 'darwin' && existsSync(OVERLAY_SWIFT),
     running: isOverlayRunning(),
     pid: isOverlayRunning() ? overlayChild.pid : null,
   };
@@ -1203,28 +1211,36 @@ function getOverlayStatus() {
 
 function startOverlay(lang = 'zh') {
   if (isOverlayRunning()) return getOverlayStatus();
-  const bin = ensureOverlayBinary();
-  if (!bin) return { ...getOverlayStatus(), error: 'Overlay binary unavailable' };
+  if (!UI_TOKEN.trim()) return { ...getOverlayStatus(), error: 'Authentication unavailable' };
+  const build = ensureOverlayBinary();
+  if (!build) return { ...getOverlayStatus(), error: 'Overlay binary unavailable' };
 
   const safeLang = lang === 'en' ? 'en' : 'zh';
   const qs = new URLSearchParams({ overlay: '1', lang: safeLang });
-  if (UI_TOKEN) qs.set('token', UI_TOKEN);
+  const token = randomBytes(32).toString('hex');
   const overlayUrl = `http://${BIND_HOST}:${ACTIVE_PORT}/?${qs.toString()}`;
 
   const child = spawn(
-    bin,
+    build.bin,
     [
       '--url', overlayUrl,
       '--data-dir', getPersistentDataDir(),
       '--parent-pid', String(process.pid),
       '--lang', safeLang,
     ],
-    { stdio: 'ignore' }
+    { stdio: ['pipe', 'ignore', 'ignore'], env: nativeEnvironment() }
   );
   overlayChild = child;
-  child.on('exit', () => {
-    if (overlayChild === child) overlayChild = null;
-  });
+  overlayToken = token;
+  overlayBuildDir = build.dir;
+  const cleanup = () => {
+    cleanOverlayBuild(build.dir);
+    if (overlayChild === child) { overlayChild = null; overlayToken = ''; overlayBuildDir = null; }
+  };
+  child.once('exit', cleanup);
+  child.once('error', cleanup);
+  child.stdin.on('error', () => { try { child.kill(); } catch {} });
+  child.stdin.end(token + '\n');
 
   const profile = readProfile();
   profile.overlayAutoStart = true;
@@ -1237,6 +1253,9 @@ function stopOverlay(persistOff = true) {
     try { overlayChild.kill('SIGTERM'); } catch {}
     overlayChild = null;
   }
+  overlayToken = '';
+  cleanOverlayBuild(overlayBuildDir);
+  overlayBuildDir = null;
   if (persistOff) {
     const profile = readProfile();
     profile.overlayAutoStart = false;
@@ -1272,7 +1291,8 @@ function execAgentApi(args, { projectId } = {}) {
 // HTTP Server
 // ---------------------------------------------------------------------------
 function validateToken(req, url) {
-  return authenticated(req, url, UI_TOKEN);
+  return authenticated(req, url, UI_TOKEN) ||
+    Boolean(overlayToken && authenticated(req, url, overlayToken));
 }
 
 function readJsonBody(req) {
@@ -1304,8 +1324,8 @@ function sendJson(res, status, obj) {
 
 function servePublic(res, relPath) {
   const safe = normalize(relPath).replace(/^(\.\.(\/|\\|$))+/, '');
-  const full = join(PUBLIC_DIR, safe);
-  if (!full.startsWith(PUBLIC_DIR) || !existsSync(full) || statSync(full).isDirectory()) {
+  const full = within(PUBLIC_DIR, join(PUBLIC_DIR, safe));
+  if (!full || !statSync(full).isFile()) {
     res.writeHead(404);
     res.end('Not found');
     return;
@@ -1321,7 +1341,14 @@ const server = createServer(async (req, res) => {
 
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Content-Security-Policy', "object-src 'none'; base-uri 'none'; form-action 'none'");
   try {
+    if (req.method === 'GET' && pathname === '/overlay-preload.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(OVERLAY_PRELOAD_JS);
+      return;
+    }
     if (req.method === 'GET' && pathname === '/preload.js') {
       res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end(PRELOAD_JS);
@@ -1329,13 +1356,19 @@ const server = createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
-      servePublic(res, 'index.html');
+      if (url.searchParams.get('overlay') === '1') {
+        // Native overlay has no host SDK or external network dependencies.
+        res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; frame-ancestors 'none'");
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(readFileSync(join(PUBLIC_DIR, 'index.html'), 'utf8').replace('src=\"/preload.js\"', 'src=\"/overlay-preload.js\"'));
+      } else servePublic(res, 'index.html');
       return;
     }
 
     if (
       req.method === 'GET' &&
       (pathname === '/styles.css' ||
+        pathname === '/boot.js' ||
         pathname === '/i18n.js' ||
         pathname === '/sprites.js' ||
         pathname === '/engine.js' ||

@@ -22,7 +22,7 @@
   const ALERT_PRIORITY = { error: 4, waiting: 3, completed: 2, subagent: 1 };
 
   const urlParams = new URLSearchParams(location.search);
-  const urlToken = urlParams.get('token') || '';
+  const urlToken = window.__AGY_OVERLAY_TOKEN || urlParams.get('token') || '';
   const isOverlay = urlParams.get('overlay') === '1';
   const isSidecarIframe = window.parent && window.parent !== window;
   const convId = () => window.sidecar?.conversationId || urlParams.get('conversationId') || '';

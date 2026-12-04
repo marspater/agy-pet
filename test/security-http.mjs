@@ -86,3 +86,23 @@ test('opt-in transcript metrics do not expose response or tool-argument text', a
     assert.equal(JSON.stringify(state).includes(secret),false);
   },{seed,transcripts:true});
 });
+
+test('native overlay document uses isolated preload and restrictive CSP', async()=>{
+  await isolatedBackend('test-only-token', async base=>{
+    const overlay=await fetch(base+'/?overlay=1');
+    assert.equal(overlay.status,200);
+    const csp=overlay.headers.get('content-security-policy');
+    for(const rule of ["default-src 'none'", "script-src 'self'", "connect-src 'self'", "frame-ancestors 'none'"]) assert.ok(csp.includes(rule));
+    const page=await overlay.text();
+    assert.ok(page.includes('src="/overlay-preload.js"'));
+    assert.ok(page.includes('src="/boot.js"'));
+    assert.ok(!page.includes('<script>'));
+    const preload=await (await fetch(base+'/overlay-preload.js')).text();
+    assert.ok(preload.includes('__AGY_OVERLAY_TOKEN'));
+    assert.ok(preload.includes('Cross-origin request rejected'));
+    assert.equal((await fetch(base+'/boot.js')).status,200);
+    const hostPage=await fetch(base+'/');
+    assert.ok((await hostPage.text()).includes('src="/preload.js"'));
+    assert.ok(!hostPage.headers.get('content-security-policy').includes('frame-ancestors'));
+  });
+});
