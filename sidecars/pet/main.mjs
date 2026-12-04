@@ -9,10 +9,14 @@
  */
 
 import { execFileSync, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { authenticated, safeImage, imageSignature, localServiceURL, within, readContainedFile, sanitizeProfile } from './security.mjs';
 import {
   cpSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
+  chmodSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -21,7 +25,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -32,7 +36,11 @@ const BIND_HOST = '127.0.0.1';
 
 const PORT = Number.parseInt(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || process.env.PORT || '0', 10);
 const UI_TOKEN = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '';
-const ID_RE = /^[0-9a-f-]{8,}$/i;
+// Environment-only opt-ins: an authenticated HTTP client cannot enable these.
+const ENABLE_TRANSCRIPTS = process.env.AGY_PET_ENABLE_TRANSCRIPTS === '1';
+const ENABLE_AGENT_ACTIONS = process.env.AGY_PET_ENABLE_AGENT_ACTIONS === '1';
+const SHOW_SESSION_TITLES = process.env.AGY_PET_SHOW_SESSION_TITLES === '1';
+const ID_RE = /^[0-9a-f-]{8,128}$/i;
 let ACTIVE_PORT = PORT;
 
 const MIME_TYPES = {
@@ -69,17 +77,23 @@ function loadPreloadJs() {
       }
     }
   }
+  return localPreloadJs();
+}
+
+function localPreloadJs() {
   return `(function(){
   const params = new URLSearchParams(location.search);
-  const token = params.get('token') || '';
+  const token = window.__AGY_OVERLAY_TOKEN || params.get('token') || '';
   const conversationId = params.get('conversationId') || '';
   window.sidecar = {
     conversationId,
     fetch(url, opts = {}) {
+      const target = new URL(url, location.href);
+      if (target.origin !== location.origin) throw new Error('Cross-origin request rejected');
       const headers = new Headers(opts.headers || {});
       if (!headers.has('Content-Type') && opts.body) headers.set('Content-Type', 'application/json');
       if (token) headers.set('X-Sidecar-Token', token);
-      return fetch(url, { ...opts, headers });
+      return fetch(target, { ...opts, headers, redirect: 'error' });
     },
     async getWorkspaceUris() { return []; },
     onWorkspaceChange() { return () => {}; },
@@ -91,6 +105,7 @@ function loadPreloadJs() {
 }
 
 const PRELOAD_JS = loadPreloadJs();
+const OVERLAY_PRELOAD_JS = localPreloadJs();
 
 // ---------------------------------------------------------------------------
 // Data directories & persistent pet profile store
@@ -188,33 +203,25 @@ function findBrainConvDir(conversationId) {
 }
 
 function readProfile() {
-  const file = join(getPersistentDataDir(), 'profile.json');
-  const defaults = {
-    activePetId: '', // empty => auto-pick first Codex pet if installed, else built-in 'mochi'
-    scene: 'minimal', // 'minimal' | 'desk' | 'garden' | 'night'
-    xp: 0,
-    affinity: 50,
-    treatsFed: 0,
-    petsGiven: 0,
-    soundEnabled: false,
-    showSubagents: true,
-    overlayBackdrop: false,
-    petScale: 1.0,
-    seenStepCount: {},
-  };
+  const root = getPersistentDataDir();
   try {
-    const raw = JSON.parse(readFileSync(file, 'utf8'));
-    return { ...defaults, ...raw };
-  } catch {
-    return defaults;
-  }
+    const bytes = readContainedFile(root, join(root,'profile.json'), 256 * 1024);
+    return sanitizeProfile(bytes ? JSON.parse(bytes.toString('utf8')) : {});
+  } catch { return sanitizeProfile({}); }
 }
 
 function writeProfile(profile) {
-  const file = join(getPersistentDataDir(), 'profile.json');
-  const tmp = `${file}.tmp.${process.pid}`;
-  writeFileSync(tmp, JSON.stringify(profile, null, 2), 'utf8');
-  renameSync(tmp, file);
+  const root = getPersistentDataDir();
+  const file = join(root, 'profile.json');
+  const tmp = join(root, '.profile-' + randomBytes(16).toString('hex') + '.tmp');
+  // Only persist bounded, explicitly allowed preference fields and counters.
+  const data = JSON.stringify(sanitizeProfile(profile), null, 2);
+  let created = false;
+  try {
+    writeFileSync(tmp, data, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    created = true;
+    renameSync(tmp, file);
+  } finally { if (created) try { rmSync(tmp, { force: true }); } catch {} }
 }
 
 // ---------------------------------------------------------------------------
@@ -295,10 +302,13 @@ function discoverAllPets() {
       if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
       const petDir = join(rootDir, ent.name);
       const manifestPath = join(petDir, 'pet.json');
-      if (!existsSync(manifestPath)) continue;
       let meta;
       try {
-        meta = JSON.parse(readFileSync(manifestPath, 'utf8'));
+        if (!within(rootDir, petDir)) continue;
+        const bytes = readContainedFile(petDir, manifestPath, 64 * 1024);
+        if (!bytes) continue;
+        meta = JSON.parse(bytes.toString('utf8'));
+        if (!meta || typeof meta !== 'object' || Array.isArray(meta)) continue;
       } catch {
         continue;
       }
@@ -315,7 +325,9 @@ function discoverAllPets() {
         if (found) sheetPath = found;
         else continue;
       }
-      if (!sheetPath.startsWith(petDir)) continue; // path traversal guard
+      if (!within(rootDir, petDir)) continue;
+      sheetPath = safeImage(petDir, sheetPath);
+      if (!sheetPath) continue;
 
       const rawId = String(meta.id || ent.name).replace(/[^a-zA-Z0-9_-]/g, '-');
       const id = `${source}:${rawId}`;
@@ -335,7 +347,7 @@ function discoverAllPets() {
         sheetUrl: `/api/pets/sheet?id=${encodeURIComponent(id)}`,
         accent: source === 'codex' ? '#8b5cf6' : (isSingleImage ? '#ec4899' : '#10b981'),
       };
-      nextMap.set(id, { dir: petDir, sheetPath, item });
+      nextMap.set(id, { rootDir, dir: petDir, sheetPath, item });
       sprites.push(item);
     }
   }
@@ -360,25 +372,21 @@ function classifyToolMood(toolName) {
   return 'working';
 }
 
-function shortToolLabel(toolName, args) {
-  const n = String(toolName || '');
-  if (!n) return '';
-  if (n.includes('read_file') || n.includes('edit_file') || n.includes('write_file')) {
-    const raw = String(args?.Path || args?.path || '').replace(/^"|"$/g, '');
-    if (raw) return `${n.replace(/_/g, ' ')}: ${basename(raw)}`;
+function shortToolLabel(toolName) {
+  switch (classifyToolMood(toolName)) {
+    case 'review': return 'Reviewing files...';
+    case 'waiting': return 'Waiting...';
+    default: return 'Using a tool...';
   }
-  if (n === 'run_command') {
-    const summary = String(args?.toolSummary || '').replace(/^"|"$/g, '');
-    if (summary) return summary;
-  }
-  if (n === 'update_focus') {
-    const f = String(args?.focus || '').replace(/^"|"$/g, '');
-    if (f) return f;
-  }
-  return n.replace(/^mcp_[^_]+_/, '').replace(/_/g, ' ');
+}
+
+function privateHookActivity(mood) {
+  return ({ working: 'Working...', review: 'Reviewing files...', waiting: 'Thinking...',
+    failed: 'Hit an error', sleeping: 'Resting...', jumping: 'Done!', waving: 'Session started!' })[mood] || '';
 }
 
 function parseTranscriptState(convId) {
+  if (!ENABLE_TRANSCRIPTS) return null;
   const brainDir = findBrainConvDir(convId);
   if (!brainDir) return null;
   const tp = join(brainDir, '.system_generated', 'logs', 'transcript.jsonl');
@@ -387,6 +395,7 @@ function parseTranscriptState(convId) {
   let st;
   try {
     st = statSync(tp);
+    if (!st.isFile() || st.size > 16 * 1024 * 1024 || !within(brainDir, tp)) return null;
   } catch {
     return null;
   }
@@ -397,7 +406,6 @@ function parseTranscriptState(convId) {
 
   let mood = 'idle';
   let activity = '';
-  let lastText = '';
   let waitingForUser = false;
   let stepCount = 0;
   let totalOutputTokens = 0;
@@ -411,8 +419,6 @@ function parseTranscriptState(convId) {
     const raw = readFileSync(tp, 'utf8');
     const lines = raw.split('\n');
     let lastStep = null;
-    let lastPendingRole = '';
-    let lastPendingType = '';
 
     for (const line of lines) {
       if (!line.trim()) continue;
@@ -437,22 +443,7 @@ function parseTranscriptState(convId) {
           contextTokens = inTok + cacheTok + outTok;
           cacheHitPct = Math.round((cacheTok / (inTok + cacheTok)) * 100);
         }
-        if (typeof obj.response === 'string' && obj.response.trim()) {
-          lastText = obj.response.replace(/\s+/g, ' ').trim().slice(0, 140);
-        } else if (typeof obj.content === 'string' && obj.content.trim()) {
-          lastText = obj.content.replace(/\s+/g, ' ').trim().slice(0, 140);
-        }
-        if (Array.isArray(obj.tool_calls)) {
-          for (const tc of obj.tool_calls) {
-            toolCallsCount++;
-            const name = tc?.name || '';
-            const args = tc?.args || {};
-            if (name === 'invoke_subagent') {
-              lastPendingRole = String(args.Role || args.role || 'Subagent').replace(/^"|"$/g, '');
-              lastPendingType = String(args.TypeName || args.typeName || '').replace(/^"|"$/g, '');
-            }
-          }
-        }
+        if (Array.isArray(obj.tool_calls)) toolCallsCount += obj.tool_calls.length;
       }
 
       // Capture spawned subagent conversationId from invoke_subagent tool output
@@ -461,10 +452,9 @@ function parseTranscriptState(convId) {
         if (m) {
           subagents.set(m[1], {
             conversationId: m[1],
-            role: lastPendingRole || 'Subagent',
-            typeName: lastPendingType || 'agent',
+            role: 'Subagent',
+            typeName: 'agent',
           });
-          lastPendingRole = '';
         }
       }
     }
@@ -481,13 +471,13 @@ function parseTranscriptState(convId) {
       } else if (lastStep.type === 'PLANNER_RESPONSE') {
         if (Array.isArray(lastStep.tool_calls) && lastStep.tool_calls.length > 0) {
           const lastTc = lastStep.tool_calls[lastStep.tool_calls.length - 1];
-          if (lastTc.name === 'ask_question') {
+          if (lastTc?.name === 'ask_question') {
             waitingForUser = true;
             mood = 'waiting';
             activity = 'Waiting for your answer...';
           } else {
             mood = ageMs > 45000 ? 'waiting' : classifyToolMood(lastTc.name);
-            activity = shortToolLabel(lastTc.name, lastTc.args);
+            activity = shortToolLabel(lastTc?.name);
           }
         } else if (lastStep.status === 'RUNNING' || ageMs < 6000) {
           mood = 'waiting';
@@ -524,12 +514,12 @@ function parseTranscriptState(convId) {
     try {
       const swarm = JSON.parse(readFileSync(swarmMembersPath, 'utf8'));
       const members = swarm?.members || {};
-      for (const [name, info] of Object.entries(members)) {
-        if (!info?.conversation_id || info.conversation_id === convId || info.killed) continue;
+      for (const info of Object.values(members)) {
+        if (!info?.conversation_id || !ID_RE.test(info.conversation_id) || info.conversation_id === convId || info.killed) continue;
         subagents.set(info.conversation_id, {
           conversationId: info.conversation_id,
-          role: name,
-          typeName: info.role || 'swarm',
+          role: 'Swarm member',
+          typeName: 'swarm',
         });
       }
     } catch {
@@ -542,7 +532,6 @@ function parseTranscriptState(convId) {
     conversationId: convId,
     mood,
     activity,
-    lastText,
     waitingForUser,
     stepCount,
     totalOutputTokens,
@@ -554,6 +543,7 @@ function parseTranscriptState(convId) {
     subagents: [...subagents.values()].slice(-6),
   };
   transcriptCache.set(convId, { mtimeMs: st.mtimeMs, size: st.size, parsed });
+  while (transcriptCache.size > 64) transcriptCache.delete(transcriptCache.keys().next().value);
   return parsed;
 }
 
@@ -617,12 +607,14 @@ async function fetchLsConversations() {
   }
   const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
   const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
-  if (!lsAddr || !csrf) return [];
+  const serviceURL = localServiceURL(lsAddr);
+  if (!serviceURL || !csrf) return [];
 
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 900);
-    const res = await fetch(`http://${lsAddr}/product.v1.ConversationService/ListConversations`, {
+    const res = await fetch(serviceURL, {
+      redirect: 'error',
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -635,7 +627,12 @@ async function fetchLsConversations() {
     clearTimeout(timer);
     if (!res.ok) return lsConvCache.list;
     const data = await res.json();
-    const convs = Array.isArray(data?.conversations) ? data.conversations : [];
+    const convs = (Array.isArray(data?.conversations) ? data.conversations : []).filter(c => typeof c?.id === 'string' && ID_RE.test(c.id)).slice(0, 12).map(c => ({
+      id: c.id,
+      annotations: { title: SHOW_SESSION_TITLES ? String(c.annotations?.title || '').slice(0, 160) : '' },
+      metadata: { projectId: ENABLE_AGENT_ACTIONS ? String(c.metadata?.projectId || '') : '' },
+      state: { runState: c.state?.runState, updateTime: c.state?.updateTime },
+    }));
     lsConvCache = { ts: now, list: convs };
     return convs;
   } catch {
@@ -656,7 +653,7 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
     seenIds.add(c.id);
     rawItems.push({
       id: c.id,
-      title: c.annotations?.title || c.state?.summary || `Session ${c.id.slice(0, 6)}`,
+      title: c.annotations?.title || `Session ${c.id.slice(0, 6)}`,
       projectId: c.metadata?.projectId || '',
       runState: c.state?.runState || 'RUN_STATE_IDLE',
       updateTimeMs: c.state?.updateTime ? Date.parse(c.state.updateTime) || 0 : 0,
@@ -698,7 +695,7 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
     let activity = '';
     if (hk && hkAge < trAge && hkAge < 25000) {
       mood = hk.mood || 'idle';
-      activity = hk.activity || '';
+      activity = privateHookActivity(mood);
     } else if (tr) {
       mood = tr.mood || 'idle';
       activity = tr.activity || '';
@@ -746,8 +743,7 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
           role: sub.role,
           typeName: sub.typeName,
           mood: subMood,
-          activity: subActive ? (subHk?.activity || subTr?.activity || 'Running...') : '',
-          lastText: subTr?.lastText || '',
+          activity: subActive ? (subTr?.activity || privateHookActivity(subMood) || 'Running...') : '',
           petId: fallbackPet.id,
           active: Boolean(subActive),
           updatedAt: Math.max(subHk?.updatedAt || 0, subTr?.updatedAt || 0),
@@ -772,7 +768,7 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
             kind: 'completed',
             conversationId: item.id,
             title: item.title,
-            text: tr?.lastText || '任务已完成！',
+            text: 'Task completed!',
           });
         }
       } else if (!prev.waiting && waiting) {
@@ -805,8 +801,7 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
       waiting,
       status,
       mood,
-      activity: running || waiting || hasError ? activity : (tr?.lastText || ''),
-      lastText: tr?.lastText || '',
+      activity: running || waiting || hasError ? activity : '',
       contextTokens: tr?.contextTokens || 0,
       cacheHitPct: tr?.cacheHitPct || 0,
       contextLevel: tr?.contextLevel || 'ok',
@@ -914,9 +909,7 @@ function sendFocusToClient(entry, reqObj) {
   try {
     entry.res.write(`data: ${payload}\n\n`);
     reqObj.triedIds.add(entry.meta.id);
-    console.log(
-      `[agy-pet] focus req=${reqObj.reqId} target=${reqObj.conversationId.slice(0, 8)} via=sse#${entry.meta.id} tier=${entry.tier} vis=${entry.meta.visible ? 1 : 0}`
-    );
+    console.log('[agy-pet] focus delivered via SSE');
     return true;
   } catch {
     uiBridgeClients.delete(entry.res);
@@ -979,7 +972,7 @@ async function buildLiveSnapshot(convId) {
   const multi = await buildMultiSessionsState(convId, profile.showSubagents !== false);
 
   // If convId wasn't specified or another session is actively running, pick smart focus
-  let effectiveConvId = convId;
+  let effectiveConvId = typeof convId === 'string' && ID_RE.test(convId) ? convId : '';
   if (!effectiveConvId && multi.sessions.length > 0) {
     effectiveConvId = multi.sessions[0].id;
   }
@@ -998,14 +991,14 @@ async function buildLiveSnapshot(convId) {
 
   if (hookState && hookAge < trAge && hookAge < 25000) {
     mood = hookState.mood || 'idle';
-    activity = hookState.activity || '';
+    activity = privateHookActivity(mood);
   } else if (transcript) {
     mood = transcript.mood || 'idle';
     activity = transcript.activity || '';
   }
   if (focusedSession?.running && (mood === 'idle' || mood === 'jumping')) {
     mood = 'working';
-    activity = activity || focusedSession.title;
+    activity = activity || 'Working...';
   }
 
   // Expire celebratory/waving/failed states gracefully back to idle after a short beat
@@ -1025,13 +1018,14 @@ async function buildLiveSnapshot(convId) {
 
   // Award real coding XP when new steps land in this conversation!
   if (effectiveConvId && transcript && transcript.stepCount > 0) {
-    const seenMap = profile.seenStepCount || {};
-    const hasSeen = Object.prototype.hasOwnProperty.call(seenMap, effectiveConvId);
-    const prevSteps = Number(seenMap[effectiveConvId] || 0);
+    const seenMap = new Map(profile.seenStepCount);
+    const hasSeen = seenMap.has(effectiveConvId);
+    const prevSteps = seenMap.get(effectiveConvId) || 0;
     if (!hasSeen) {
       const initDelta = trAge <= 120000 ? Math.min(12, transcript.stepCount) : 0;
       if (initDelta > 0) profile.xp = (profile.xp || 0) + initDelta * 6;
-      profile.seenStepCount = { ...seenMap, [effectiveConvId]: transcript.stepCount };
+      seenMap.set(effectiveConvId, transcript.stepCount);
+      profile.seenStepCount = [...seenMap].slice(-512);
       try {
         writeProfile(profile);
       } catch {
@@ -1040,7 +1034,8 @@ async function buildLiveSnapshot(convId) {
     } else if (transcript.stepCount > prevSteps) {
       const delta = Math.min(50, transcript.stepCount - prevSteps);
       profile.xp = (profile.xp || 0) + delta * 6;
-      profile.seenStepCount = { ...seenMap, [effectiveConvId]: transcript.stepCount };
+      seenMap.set(effectiveConvId, transcript.stepCount);
+      profile.seenStepCount = [...seenMap].slice(-512);
       try {
         writeProfile(profile);
       } catch {
@@ -1059,6 +1054,7 @@ async function buildLiveSnapshot(convId) {
 
   return {
     conversationId: effectiveConvId || null,
+    capabilities: { transcriptMetrics: ENABLE_TRANSCRIPTS, agentActions: ENABLE_AGENT_ACTIONS, sessionTitles: SHOW_SESSION_TITLES },
     mood,
     activity,
     stats: {
@@ -1124,6 +1120,7 @@ function resolveActiveConversationId() {
     return topId;
   }
 
+  if (!ENABLE_TRANSCRIPTS) return recs[0]?.cid || '';
   // Fallback: newest modified transcript.jsonl across Antigravity brain dirs
   let bestId = recs[0]?.cid || '';
   let bestMtime = recs[0]?.updatedAt || 0;
@@ -1157,53 +1154,52 @@ function resolveActiveConversationId() {
 // ---------------------------------------------------------------------------
 const OVERLAY_DIR = resolve(__dirname, '..', '..', 'native', 'macos');
 const OVERLAY_SWIFT = join(OVERLAY_DIR, 'PetOverlay.swift');
-const OVERLAY_BIN = join(OVERLAY_DIR, 'agy-pet-overlay');
 let overlayChild = null;
+let overlayToken = '';
+let overlayBuildDir = null;
 
 function isOverlayRunning() {
   return Boolean(overlayChild && overlayChild.exitCode === null && !overlayChild.killed);
 }
 
-function ensureOverlayBinary() {
-  if (process.platform !== 'darwin') return null;
-  if (existsSync(OVERLAY_BIN)) {
-    try {
-      const binStat = statSync(OVERLAY_BIN);
-      const srcStat = existsSync(OVERLAY_SWIFT) ? statSync(OVERLAY_SWIFT) : null;
-      if (!srcStat || binStat.mtimeMs >= srcStat.mtimeMs) return OVERLAY_BIN;
-    } catch {
-      return OVERLAY_BIN;
-    }
+function cleanOverlayBuild(dir) {
+  if (dir) try { rmSync(dir, { recursive: true, force: true }); } catch {}
+}
+
+function nativeEnvironment() {
+  // Do not pass host credentials, API tokens, NODE_OPTIONS or loader overrides.
+  const env = { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' };
+  for (const key of ['HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'USER', 'LOGNAME']) {
+    if (process.env[key]) env[key] = process.env[key];
   }
-  if (!existsSync(OVERLAY_SWIFT)) return null;
+  return env;
+}
+
+function ensureOverlayBinary() {
+  if (process.platform !== 'darwin' || !existsSync(OVERLAY_SWIFT)) return null;
+  let dir;
   try {
-    execFileSync(
-      'swiftc',
-      [
-        '-O',
-        OVERLAY_SWIFT,
-        '-o',
-        OVERLAY_BIN,
-        '-framework',
-        'AppKit',
-        '-framework',
-        'WebKit',
-        '-framework',
-        'CoreGraphics',
-        '-framework',
-        'Carbon',
-      ],
-      { stdio: 'ignore', timeout: 45000 }
-    );
-    return existsSync(OVERLAY_BIN) ? OVERLAY_BIN : null;
+    dir = mkdtempSync(join(tmpdir(), 'agy-pet-overlay-'));
+    chmodSync(dir, 0o700);
+    // Always compile audited source; never execute a cached checkout binary.
+    const bin = join(dir, 'agy-pet-overlay');
+    execFileSync('/usr/bin/swiftc', [
+      '-O', OVERLAY_SWIFT, '-o', bin,
+      '-framework', 'AppKit', '-framework', 'WebKit',
+      '-framework', 'CoreGraphics', '-framework', 'Carbon',
+    ], { env: nativeEnvironment(), stdio: 'ignore', timeout: 45000 });
+    if (!statSync(bin).isFile()) throw new Error('Invalid overlay output');
+    chmodSync(bin, 0o700);
+    return { bin, dir };
   } catch {
+    cleanOverlayBuild(dir);
     return null;
   }
 }
 
 function getOverlayStatus() {
   return {
-    supported: process.platform === 'darwin' && (existsSync(OVERLAY_BIN) || existsSync(OVERLAY_SWIFT)),
+    supported: process.platform === 'darwin' && existsSync(OVERLAY_SWIFT),
     running: isOverlayRunning(),
     pid: isOverlayRunning() ? overlayChild.pid : null,
   };
@@ -1211,28 +1207,36 @@ function getOverlayStatus() {
 
 function startOverlay(lang = 'zh') {
   if (isOverlayRunning()) return getOverlayStatus();
-  const bin = ensureOverlayBinary();
-  if (!bin) return { ...getOverlayStatus(), error: 'Overlay binary unavailable' };
+  if (!UI_TOKEN.trim()) return { ...getOverlayStatus(), error: 'Authentication unavailable' };
+  const build = ensureOverlayBinary();
+  if (!build) return { ...getOverlayStatus(), error: 'Overlay binary unavailable' };
 
   const safeLang = lang === 'en' ? 'en' : 'zh';
   const qs = new URLSearchParams({ overlay: '1', lang: safeLang });
-  if (UI_TOKEN) qs.set('token', UI_TOKEN);
+  const token = randomBytes(32).toString('hex');
   const overlayUrl = `http://${BIND_HOST}:${ACTIVE_PORT}/?${qs.toString()}`;
 
   const child = spawn(
-    bin,
+    build.bin,
     [
       '--url', overlayUrl,
       '--data-dir', getPersistentDataDir(),
       '--parent-pid', String(process.pid),
       '--lang', safeLang,
     ],
-    { stdio: 'ignore' }
+    { stdio: ['pipe', 'ignore', 'ignore'], env: nativeEnvironment() }
   );
   overlayChild = child;
-  child.on('exit', () => {
-    if (overlayChild === child) overlayChild = null;
-  });
+  overlayToken = token;
+  overlayBuildDir = build.dir;
+  const cleanup = () => {
+    cleanOverlayBuild(build.dir);
+    if (overlayChild === child) { overlayChild = null; overlayToken = ''; overlayBuildDir = null; }
+  };
+  child.once('exit', cleanup);
+  child.once('error', cleanup);
+  child.stdin.on('error', () => { try { child.kill(); } catch {} });
+  child.stdin.end(token + '\n');
 
   const profile = readProfile();
   profile.overlayAutoStart = true;
@@ -1245,6 +1249,9 @@ function stopOverlay(persistOff = true) {
     try { overlayChild.kill('SIGTERM'); } catch {}
     overlayChild = null;
   }
+  overlayToken = '';
+  cleanOverlayBuild(overlayBuildDir);
+  overlayBuildDir = null;
   if (persistOff) {
     const profile = readProfile();
     profile.overlayAutoStart = false;
@@ -1261,12 +1268,13 @@ process.on('SIGINT', () => { stopOverlay(false); process.exit(0); });
 // AgentAPI helper (for /_sidecar/* compatibility)
 // ---------------------------------------------------------------------------
 function execAgentApi(args, { projectId } = {}) {
+  if (!ENABLE_AGENT_ACTIONS) throw new Error('Agent actions disabled');
   const env = { ...process.env };
   if (projectId) env.ANTIGRAVITY_PROJECT_ID = projectId;
   const exe = process.env.ANTIGRAVITY_AGENTAPI_EXE;
   const file = exe || 'agentapi';
   const execArgs = exe ? ['agentapi', ...args] : args;
-  const out = execFileSync(file, execArgs, { encoding: 'utf8', env }).trim();
+  const out = execFileSync(file, execArgs, { encoding: 'utf8', env, timeout: 15000, maxBuffer: 1024 * 1024 }).trim();
   if (!out) return {};
   try {
     return JSON.parse(out);
@@ -1279,9 +1287,8 @@ function execAgentApi(args, { projectId } = {}) {
 // HTTP Server
 // ---------------------------------------------------------------------------
 function validateToken(req, url) {
-  if (!UI_TOKEN) return true;
-  const provided = req.headers['x-sidecar-token'] || url.searchParams.get('token');
-  return provided === UI_TOKEN;
+  return authenticated(req, url, UI_TOKEN) ||
+    Boolean(overlayToken && authenticated(req, url, overlayToken));
 }
 
 function readJsonBody(req) {
@@ -1314,21 +1321,33 @@ function sendJson(res, status, obj) {
 function servePublic(res, relPath) {
   const safe = normalize(relPath).replace(/^(\.\.(\/|\\|$))+/, '');
   const full = join(PUBLIC_DIR, safe);
-  if (!full.startsWith(PUBLIC_DIR) || !existsSync(full) || statSync(full).isDirectory()) {
+  const bytes = readContainedFile(PUBLIC_DIR, full, 16 * 1024 * 1024);
+  if (!bytes) {
     res.writeHead(404);
     res.end('Not found');
     return;
   }
   const ext = extname(full).toLowerCase();
   res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream', 'Cache-Control': 'no-store' });
-  res.end(readFileSync(full));
+  res.end(bytes);
 }
 
 const server = createServer(async (req, res) => {
-  const url = new URL(req.url || '/', `http://${BIND_HOST}:${ACTIVE_PORT || 80}`);
+  let url;
+  try { url = new URL(req.url || '/', `http://${BIND_HOST}:${ACTIVE_PORT || 80}`); }
+  catch { sendJson(res, 400, { error: 'Invalid request URL' }); return; }
   const pathname = url.pathname;
 
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Content-Security-Policy', "object-src 'none'; base-uri 'none'; form-action 'none'");
   try {
+    if (req.method === 'GET' && pathname === '/overlay-preload.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(OVERLAY_PRELOAD_JS);
+      return;
+    }
     if (req.method === 'GET' && pathname === '/preload.js') {
       res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end(PRELOAD_JS);
@@ -1336,13 +1355,19 @@ const server = createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
-      servePublic(res, 'index.html');
+      if (url.searchParams.get('overlay') === '1') {
+        // Native overlay has no host SDK or external network dependencies.
+        res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; frame-ancestors 'none'");
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(readFileSync(join(PUBLIC_DIR, 'index.html'), 'utf8').replace('src=\"/preload.js\"', 'src=\"/overlay-preload.js\"'));
+      } else servePublic(res, 'index.html');
       return;
     }
 
     if (
       req.method === 'GET' &&
       (pathname === '/styles.css' ||
+        pathname === '/boot.js' ||
         pathname === '/i18n.js' ||
         pathname === '/sprites.js' ||
         pathname === '/engine.js' ||
@@ -1363,10 +1388,20 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    // Backend policy applies to both native UI and SDK compatibility endpoints.
+    if (!ENABLE_AGENT_ACTIONS && req.method === 'POST' && (
+      pathname.startsWith('/_sidecar/') || pathname === '/api/sessions/reply' || pathname === '/api/sessions/new'
+    )) {
+      sendJson(res, 403, { error: 'Agent actions disabled by local configuration' });
+      return;
+    }
+
     // Built-in /_sidecar/* routes
     if (req.method === 'POST' && pathname === '/_sidecar/get-conversation-metadata') {
       const data = await readJsonBody(req);
-      sendJson(res, 200, execAgentApi(['get-conversation-metadata', data.conversationId]));
+      const result = execAgentApi(['get-conversation-metadata', data.conversationId]);
+      // Do not return raw metadata or transcript content to the pet UI.
+      sendJson(res, 200, { conversationId: String(data.conversationId || ''), available: Boolean(result) });
       return;
     }
     if (req.method === 'POST' && pathname === '/_sidecar/send-message') {
@@ -1374,12 +1409,14 @@ const server = createServer(async (req, res) => {
       const args = ['send-message'];
       if (data.title) args.push('--title', data.title);
       args.push(data.conversationId, data.message);
-      sendJson(res, 200, execAgentApi(args, { projectId: data.projectId }));
+      execAgentApi(args, { projectId: data.projectId });
+      sendJson(res, 200, { ok: true });
       return;
     }
     if (req.method === 'POST' && pathname === '/_sidecar/new-conversation') {
       const data = await readJsonBody(req);
-      sendJson(res, 200, execAgentApi(['new-conversation', '--model', data.model || 'flash', data.message], { projectId: data.projectId }));
+      execAgentApi(['new-conversation', '--model', data.model || 'flash', data.message], { projectId: data.projectId });
+      sendJson(res, 200, { ok: true });
       return;
     }
 
@@ -1394,8 +1431,8 @@ const server = createServer(async (req, res) => {
       }
       const ext = m[1] === 'jpeg' ? 'jpg' : m[1];
       const buf = Buffer.from(m[2], 'base64');
-      if (buf.length === 0 || buf.length > 4 * 1024 * 1024) {
-        sendJson(res, 400, { error: 'Image size must be under 4 MB.' });
+      if (!imageSignature(buf, ext) || buf.length > 4 * 1024 * 1024) {
+        sendJson(res, 400, { error: 'Image must have a valid supported image signature and be under 4 MB.' });
         return;
       }
       const displayName = String(data.name || '').trim().slice(0, 32) || 'My Pet';
@@ -1404,12 +1441,13 @@ const server = createServer(async (req, res) => {
         .replace(/[^a-z0-9_-]+/g, '-')
         .replace(/^-+|-+$/g, '')
         .slice(0, 24) || 'custom';
-      const rawId = `${slugBase}-${Date.now().toString(36).slice(-4)}`;
+      const rawId = `${slugBase}-${randomBytes(8).toString('hex')}`;
       const petsRoot = join(getPersistentDataDir(), 'pets');
       const petDir = join(petsRoot, rawId);
-      mkdirSync(petDir, { recursive: true });
+      mkdirSync(petsRoot, { recursive: true, mode: 0o700 });
+      mkdirSync(petDir, { mode: 0o700 });
       const imageFile = `image.${ext}`;
-      writeFileSync(join(petDir, imageFile), buf);
+      writeFileSync(join(petDir, imageFile), buf, { flag: 'wx', mode: 0o600 });
       writeFileSync(
         join(petDir, 'pet.json'),
         JSON.stringify(
@@ -1441,7 +1479,7 @@ const server = createServer(async (req, res) => {
       const petId = String(data.petId || '');
       const entry = discoveredSpriteMap.get(petId);
       const petsRoot = resolve(getPersistentDataDir(), 'pets');
-      if (!entry || !entry.item?.deletable || !resolve(entry.dir).startsWith(petsRoot + '/')) {
+      if (!entry || !entry.item?.deletable || !within(petsRoot, entry.dir)) {
         sendJson(res, 400, { error: 'This companion cannot be deleted.' });
         return;
       }
@@ -1462,17 +1500,19 @@ const server = createServer(async (req, res) => {
       const id = url.searchParams.get('id') || '';
       if (!discoveredSpriteMap.has(id)) discoverAllPets();
       const entry = discoveredSpriteMap.get(id);
-      if (!entry || !existsSync(entry.sheetPath)) {
+      const safePath = entry && within(entry.rootDir, entry.dir) && safeImage(entry.dir, entry.sheetPath);
+      const bytes = safePath && readContainedFile(entry.dir, safePath, 16 * 1024 * 1024);
+      if (!bytes) {
         res.writeHead(404);
         res.end('Spritesheet not found');
         return;
       }
-      const ext = extname(entry.sheetPath).toLowerCase();
+      const ext = extname(safePath).toLowerCase();
       res.writeHead(200, {
         'Content-Type': MIME_TYPES[ext] || 'image/webp',
-        'Cache-Control': 'private, max-age=300',
+        'Cache-Control': 'no-store',
       });
-      res.end(readFileSync(entry.sheetPath));
+      res.end(bytes);
       return;
     }
 
@@ -1597,12 +1637,12 @@ const server = createServer(async (req, res) => {
         sendJson(res, 400, { error: 'Missing conversationId or message' });
         return;
       }
-      const result = execAgentApi(['send-message', targetId, message], { projectId: projectId || undefined });
+      execAgentApi(['send-message', targetId, message], { projectId: projectId || undefined });
       // Invalidate LS cache & optimistically mark running so UI updates immediately
       lsConvCache.ts = 0;
       const prev = prevSessionSnapshot.get(targetId);
       prevSessionSnapshot.set(targetId, { running: true, waiting: false, subIds: prev?.subIds || new Set() });
-      sendJson(res, 200, { ok: true, result });
+      sendJson(res, 200, { ok: true });
       return;
     }
 
@@ -1621,9 +1661,9 @@ const server = createServer(async (req, res) => {
       if (model && /^[a-zA-Z0-9._-]+$/.test(model)) args.push(`--model=${model}`);
       if (title) args.push(`--title=${title.slice(0, 80)}`);
       args.push(message);
-      const result = execAgentApi(args, { projectId: projectId || undefined });
+      execAgentApi(args, { projectId: projectId || undefined });
       lsConvCache.ts = 0;
-      sendJson(res, 200, { ok: true, result });
+      sendJson(res, 200, { ok: true });
       return;
     }
 
@@ -1654,9 +1694,7 @@ const server = createServer(async (req, res) => {
               conversationId: pendingFocus.conversationId,
               parentConversationId: pendingFocus.parentConversationId,
             };
-            console.log(
-              `[agy-pet] focus req=${pendingFocus.reqId} target=${pendingFocus.conversationId.slice(0, 8)} via=poll(${bridgeId}) vis=${isVisible ? 1 : 0}`
-            );
+            console.log('[agy-pet] focus delivered via poll');
           }
         }
       }
@@ -1699,9 +1737,10 @@ const server = createServer(async (req, res) => {
         profile.affinity = Math.min(100, (profile.affinity ?? 50) + 5);
         profile.xp = (profile.xp || 0) + 8;
       } else if (action === 'select-pet' && typeof data.petId === 'string') {
-        profile.activePetId = data.petId;
+        const chosen = discoverAllPets().find(p => p.id === data.petId);
+        if (chosen) profile.activePetId = chosen.id;
       } else if (action === 'set-scene' && ['minimal', 'desk', 'garden', 'night'].includes(data.scene)) {
-        profile.scene = data.scene;
+        profile.scene = ['minimal', 'desk', 'garden', 'night'].find(scene => scene === data.scene);
         if (typeof data.enableOverlayBackdrop === 'boolean') {
           profile.overlayBackdrop = data.enableOverlayBackdrop;
         }
@@ -1725,7 +1764,7 @@ const server = createServer(async (req, res) => {
 
     sendJson(res, 404, { error: 'Not found' });
   } catch (err) {
-    sendJson(res, 500, { error: err?.message || String(err) });
+    sendJson(res, 500, { error: 'Internal server error' });
   }
 });
 
@@ -1735,6 +1774,7 @@ server.listen(PORT, BIND_HOST, () => {
   if (
     process.platform === 'darwin' &&
     PORT !== 0 &&
+    UI_TOKEN.trim() &&
     process.env.ANTIGRAVITY_PET_NO_AUTO_OVERLAY !== '1' &&
     readProfile().overlayAutoStart === true
   ) {

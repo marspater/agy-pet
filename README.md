@@ -7,7 +7,7 @@
 **Codex-style frameless floating companion, 1-PNG instant animated pet, multi-session monitor & 32-bit pixel Swarm terrarium for Google Antigravity.**
 
 [![Version](https://img.shields.io/badge/version-0.6.3-3b82f6.svg)](plugin.json)
-[![Platform](https://img.shields.io/badge/Antigravity-Official%20Plugin-10b981.svg)](plugin.json)
+[![Platform](https://img.shields.io/badge/Antigravity-Community%20Plugin-10b981.svg)](plugin.json)
 [![Zero Patch](https://img.shields.io/badge/Host%20Patching-Zero-8b5cf6.svg)](#architecture)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b.svg)](LICENSE)
 
@@ -62,17 +62,21 @@ English | **[简体中文](./README.zh-CN.md)**
   - **Proactive Alerts, New Task / Inline Quick Reply & `<5ms` Jump**: Promotes completed, waiting-for-input, errored, or subagent events to the top of the stack; fan out cards upward to jump directly to any session/subagent (`toggleConversation` via SSE + poll-fallback bridge), launch a new background task (`agentapi new-conversation`), or reply inline with full CJK IME support.
 - **🐾 Full Codex Pets Compatibility (v1 & v2) + `/hatch-pet` AI Hatching**
   - Auto-discovers `~/.codex/pets/*/pet.json` + `spritesheet.webp`/`.png` (`8×9` v1 and `8×11` v2 `192×208` grids with alpha frame counting & 16-angle gaze rows), or describe any character via `/hatch-pet` to generate & pack a custom spritesheet automatically.
-- **🛡️ 100% Official Plugin Architecture (Zero Host Patching & Lossless Migration)**
+- **🛡️ Community Plugin Architecture (Zero Host Patching & Lossless Migration)**
   - Uses only `plugin.json`, read-only `hooks.json` (`PreToolUse` intentionally omitted), `sidecars/pet`, and `skills/hatch-pet`. Upgrading from legacy `antigravity-pet` automatically migrates your XP, affinity, overlay prefs, and custom pets without data loss.
 
 ---
+
+## Security-hardened fork (preview)
+
+This community fork is not endorsed by Google. Agent actions, transcript monitoring and session titles are disabled by default; see [SECURITY.md](SECURITY.md) for opt-in settings, limitations, and verification instructions. The hardened branch is a review candidate, not an approved release. Do not install it for sensitive work until CI and manual host tests pass.
 
 ## 🚀 Installation
 
 ### Option 1: One-Line Install via Antigravity CLI (`agy`)
 
 ```bash
-agy plugin install https://github.com/RZRZ-Q/agy-pet
+agy plugin install https://github.com/marspater/agy-pet
 ```
 
 ### Option 2: Git Clone & Symlink (Live Hot-Reload)
@@ -80,7 +84,7 @@ agy plugin install https://github.com/RZRZ-Q/agy-pet
 Clone the repository and symlink it into Antigravity's global plugins directory (hot-loaded live without restarting Antigravity):
 
 ```bash
-git clone https://github.com/RZRZ-Q/agy-pet.git
+git clone https://github.com/marspater/agy-pet.git
 mkdir -p ~/.gemini/config/plugins
 ln -sfn "$(pwd)/agy-pet" ~/.gemini/config/plugins/agy-pet
 ```
@@ -90,7 +94,7 @@ ln -sfn "$(pwd)/agy-pet" ~/.gemini/config/plugins/agy-pet
 2. Click **Float (`悬浮`)** in the topbar to pop out the transparent floating companion (you can close the auxiliary pane afterward — Antigravity keeps the `<5ms` jump bridge alive automatically).
 3. Open the **Wardrobe** drawer to switch between the 4 pixel stages, upload any **1-PNG** character, or run `/hatch-pet`; **right-click** the floating pet for the native macOS SF Symbols menu (`Hide Pet`, fullscreen auto-hide, size zoom, window anchoring, treats).
 
-> **Requirements**: Node.js 20+. On macOS, Xcode Command Line Tools (`swiftc`) auto-compiles the native ~160 KB transparent overlay on first launch. Optional `/hatch-pet` spritesheet packing uses Python 3 + `Pillow` (`pip install pillow`).
+> **Requirements**: Node.js 20+. On macOS, Xcode Command Line Tools (`swiftc`) compiles the native overlay into a fresh private directory on each start. Optional `/hatch-pet` spritesheet packing uses Python 3 + `Pillow` (`pip install pillow`).
 
 ---
 
@@ -98,7 +102,7 @@ ln -sfn "$(pwd)/agy-pet" ~/.gemini/config/plugins/agy-pet
 
 ```text
 agy-pet/
-├── plugin.json                     # Official Antigravity plugin manifest (v0.6.0)
+├── plugin.json                     # Antigravity plugin manifest
 ├── hooks.json                      # Read-only lifecycle hooks (SessionStart, PreInvocation, PostToolUse, Stop)
 ├── hooks/record-event.mjs          # <15ms zero-dep hook state recorder -> PLUGIN_DATA/hook_state.json
 ├── sidecars/pet/
@@ -116,8 +120,11 @@ agy-pet/
 ## 🧪 Development & Testing
 
 ```bash
+node --test test/security-unit.mjs test/security-http.mjs test/security-hooks.mjs
 node test/smoke.mjs
 ```
+
+Generate a source integrity manifest from a clean checkout with `node scripts/verify-release.mjs`. Review the commit and CI results before any release.
 
 ---
 

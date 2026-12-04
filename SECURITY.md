@@ -1,0 +1,33 @@
+# Security and privacy (hardening branch)
+
+This fork defaults to passive monitoring. The original host's security and tool approval policies still apply.
+
+Environment variables for the **sidecar process** (restart after changing):
+
+| Setting | Default | Effect when set to `1` |
+| --- | --- | --- |
+| `AGY_PET_ENABLE_TRANSCRIPTS` | Off | Reads local transcripts and swarm metadata for context tokens, detailed activity, XP and subagent display. Response text, command summaries, filenames and role text are not returned by the UI API. |
+| `AGY_PET_ENABLE_AGENT_ACTIONS` | Off | Allows quick replies, background tasks and hatch requests through the authenticated backend. May initiate tools subject to Antigravity's approval settings. |
+| `AGY_PET_SHOW_SESSION_TITLES` | Off | Displays conversation titles rather than generic session labels. |
+
+Basic lifecycle animation and session status work without transcript monitoring. Some context statistics, XP and subagent features need transcript opt-in. Hatch copies a prompt instead of submitting it when agent actions are off. The local language service still provides session IDs and status; the sidecar does not retain its entire response. Existing hook logs and profile files are not retroactively erased.
+
+The frontend uses the same server-side messaging policy for hatch, reply and new task. This is not a sandbox for the host SDK. Do not expose the sidecar to other machines or enable permissive agent tool approvals.
+
+Run `node --test test/security-unit.mjs test/security-http.mjs` and `node test/smoke.mjs` with Node.js 20+. Full Antigravity and native macOS integration testing remain required. This is a hardening branch, not a certified secure release.
+
+## Native overlay hardening
+
+The macOS overlay is compiled from source into a fresh private temporary directory on each start using the system compiler; cached checkout executables are ignored. The build directory is removed on exit/stop. The native process receives a fresh 256-bit per-launch token over stdin, not via argv, and does not inherit the host credential environment. Its token is revoked when the overlay exits. Native overlay navigation and bridge messages are restricted to its own loopback origin and main frame. Its web document uses a separate local preload, a nonpersistent WebView store, and a restrictive Content Security Policy. The host sidecar keeps its original SDK and a less restrictive policy for compatibility.
+
+Image requests still use read-only query tokens, and the host's SDK may supply a URL token for its own UI. This does not isolate a malicious process already running as the same OS user. Native compilation and actual host WebView compatibility require macOS testing. A fresh compile may add startup latency.
+
+## Verification and release policy
+
+GitHub Actions runs security regression and functional tests across Linux, macOS and Windows with Node 22/24, compiles the Swift overlay on macOS, and runs CodeQL for JavaScript and Python. Actions are pinned to immutable commit hashes; repository checkout credentials are not persisted. CodeQL upload may require code scanning to be enabled on this fork. Automated tests are necessary but do not validate real Antigravity SDK integration or the interactive WebView. Before merging or releasing, require successful CI, inspect CodeQL findings, test manually in a disposable host profile (including authentication and optional agent actions), review changes and generate a SHA-256 source manifest with `node scripts/verify-release.mjs` from a clean checkout. The manifest identifies source bytes; it is not a signature or proof of provenance. No release is authorized by this document.
+
+Opt-in transcript parsing skips files larger than 16 MiB, and custom pet manifests larger than 64 KiB are rejected. This bounds ordinary oversized inputs but is not a hard memory or CPU sandbox. Report security issues privately through GitHub's private vulnerability reporting if enabled; avoid including real conversation contents or credentials in reports.
+
+## CodeQL remediation
+
+Manifest, static-asset and sprite reads now use a bounded open-file descriptor rather than checking a file and reopening it for reading. Canonical path checks and no-follow flags reduce symlink risk, but portable Node APIs do not guarantee isolation against concurrent replacement of ancestor directories by a malicious local process. Session counters are held in a Map and persisted as a bounded array of key/value pairs; legacy counter objects are migrated. Profile writes use an explicit schema and exclusive private temporary files followed by atomic rename. Validated UI preferences intentionally remain persistable, so a generic network-data-to-file finding may still require manual review. Focus logs omit all client-provided identifiers. No CodeQL rules are suppressed.

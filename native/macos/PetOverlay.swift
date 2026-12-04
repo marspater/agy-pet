@@ -115,8 +115,10 @@ final class TransparentPetWebView: WKWebView {
 // ---------------------------------------------------------------------------
 // Main Overlay Application Delegate
 // ---------------------------------------------------------------------------
-final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandler, PetWebViewMenuDelegate {
+final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, PetWebViewMenuDelegate {
     private let baseUrl: String
+    private let authToken: String
+    private let trustedPort: Int
     private let dataDir: String
     private let parentPid: Int32
     private let isChinese: Bool
@@ -166,8 +168,10 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
     private var hotKeyRefs: [EventHotKeyRef?] = []
     private var hiddenStatusItem: NSStatusItem? = nil
 
-    init(baseUrl: String, dataDir: String, parentPid: Int32, isChinese: Bool) {
+    init(baseUrl: String, authToken: String, trustedPort: Int, dataDir: String, parentPid: Int32, isChinese: Bool) {
         self.baseUrl = baseUrl
+        self.authToken = authToken
+        self.trustedPort = trustedPort
         self.dataDir = dataDir
         self.parentPid = parentPid
         self.isChinese = isChinese
@@ -266,10 +270,16 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
         panel.ignoresMouseEvents = false
 
         let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        // The token is sent via stdin, not argv, and injected only into the local main frame.
+        // The launcher generates exactly 64 lowercase hexadecimal characters.
+        let tokenScript = "if (location.origin === 'http://127.0.0.1:\(trustedPort)') { Object.defineProperty(window, '__AGY_OVERLAY_TOKEN', {value:'\(authToken)', writable:false, configurable:false}); }"
+        config.userContentController.addUserScript(WKUserScript(source: tokenScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         config.userContentController.add(self, name: "petOverlay")
         config.preferences.setValue(false, forKey: "developerExtrasEnabled")
 
         webView = TransparentPetWebView(frame: NSRect(origin: .zero, size: initSize), configuration: config)
+        webView.navigationDelegate = self
         webView.autoresizingMask = [.width, .height]
         webView.setValue(false, forKey: "drawsBackground")
         if #available(macOS 12.0, *) {
@@ -1117,8 +1127,28 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
     // -----------------------------------------------------------------------
     // JS -> Swift Bridge Messages
     // -----------------------------------------------------------------------
+    private func isTrustedPage(_ url: URL?) -> Bool {
+        guard let url = url, url.scheme == "http", url.host == "127.0.0.1",
+              url.port == trustedPort, url.user == nil, url.password == nil else { return false }
+        return url.path == "/" || url.path == "/index.html"
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        let allowed = navigationAction.targetFrame?.isMainFrame == true && isTrustedPage(navigationAction.request.url)
+        decisionHandler(allowed ? .allow : .cancel)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        decisionHandler(navigationResponse.isForMainFrame && isTrustedPage(navigationResponse.response.url) ? .allow : .cancel)
+    }
+
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.name == "petOverlay",
+        let origin = message.frameInfo.securityOrigin
+        guard message.name == "petOverlay", message.frameInfo.isMainFrame,
+              origin.protocol == "http", origin.host == "127.0.0.1", origin.port == trustedPort,
+              isTrustedPage(message.frameInfo.request.url),
               let body = message.body as? [String: Any],
               let msgType = body["type"] as? String else {
             return
@@ -1606,14 +1636,22 @@ while idx < args.count {
     idx += 1
 }
 
-if argUrl.isEmpty {
-    fputs("Usage: agy-pet-overlay --url <http://127.0.0.1:PORT/?token=...&overlay=1>\n", stderr)
+guard let launchURL = URLComponents(string: argUrl),
+      launchURL.scheme == "http", launchURL.host == "127.0.0.1",
+      let trustedPort = launchURL.port, (1...65535).contains(trustedPort),
+      launchURL.user == nil, launchURL.password == nil,
+      launchURL.path == "/", launchURL.fragment == nil,
+      launchURL.queryItems?.contains(where: { $0.name == "token" }) != true,
+      let authToken = readLine(), authToken.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
+    fputs("Invalid local overlay URL or missing stdin authentication token.\n", stderr)
     exit(2)
 }
 
 let app = NSApplication.shared
 let delegate = PetOverlayApp(
     baseUrl: argUrl,
+    authToken: authToken,
+    trustedPort: trustedPort,
     dataDir: argDataDir,
     parentPid: argParentPid,
     isChinese: argLang.lowercased().hasPrefix("zh")

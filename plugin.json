@@ -4,14 +4,14 @@
   "displayName": "AGY Pet",
   "version": "0.6.3",
   "license": "MIT",
-  "description": "Official zero-patch desktop companion & Codex-style transparent floating pet for Google Antigravity — 1-PNG instant animated companions, full Codex Pets (v1/v2 & 16-angle gaze) compatibility, 4 pixel-art stages, macOS frameless overlay with fullscreen auto-hide, multi-session banners & clickable subagent swarms.",
+  "description": "Community zero-patch desktop companion & Codex-style transparent floating pet for Google Antigravity — 1-PNG instant animated companions, full Codex Pets (v1/v2 & 16-angle gaze) compatibility, 4 pixel-art stages, macOS frameless overlay with fullscreen auto-hide, multi-session banners & clickable subagent swarms.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "RZRZ-Q",
     "url": "https://github.com/RZRZ-Q"
   },
-  "homepage": "https://github.com/RZRZ-Q/agy-pet",
-  "repository": "https://github.com/RZRZ-Q/agy-pet",
+  "homepage": "https://github.com/marspater/agy-pet",
+  "repository": "https://github.com/marspater/agy-pet",
   "suggestedPrompts": [
     "Open the AGY Pet panel to watch my companion react to coding",
     "Hatch a custom cyberpunk shiba inu pet wearing neon sunglasses",

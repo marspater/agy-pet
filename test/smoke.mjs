@@ -14,11 +14,16 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { once } from 'node:events';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, '..');
 
 const tmpData = mkdtempSync(join(tmpdir(), 'agy-pet-test-'));
+const testEnv = { ...process.env, HOME: tmpData, USERPROFILE: tmpData, PLUGIN_DATA: tmpData };
+for (const key of Object.keys(testEnv)) {
+  if (/^(ANTIGRAVITY_|AGY_PET_|NODE_OPTIONS$|NODE_PATH$)/.test(key)) delete testEnv[key];
+}
 // Seed an isolated empty profile so startup skips legacy host-data migration during tests
 writeFileSync(join(tmpData, 'profile.json'), '{}', 'utf8');
 
@@ -45,13 +50,13 @@ try {
   // 1. Test lifecycle hook script (PostToolUse + Stop)
   const testConvId = '11111111-2222-3333-4444-555555555555';
   const hookStart = Date.now();
-  const hookRes = spawnSync('node', [join(ROOT, 'hooks/record-event.mjs')], {
+  const hookRes = spawnSync(process.execPath, [join(ROOT, 'hooks/record-event.mjs')], {
     input: JSON.stringify({
       conversationId: testConvId,
       hookEventName: 'PostToolUse',
       toolCall: { name: 'edit_file', args: { Path: '/tmp/foo.ts' } },
     }),
-    env: { ...process.env, PLUGIN_DATA: tmpData },
+    env: testEnv,
     encoding: 'utf8',
     timeout: 2000,
   });
@@ -65,17 +70,22 @@ try {
 
   // 2. Live Sidecar HTTP + Auth + Codex Pet discovery + Interactions
   const token = 'pet-secret-token-777';
-  const child = spawn('node', [join(ROOT, 'sidecars/pet/main.mjs')], {
+  const child = spawn(process.execPath, [join(ROOT, 'sidecars/pet/main.mjs')], {
     env: {
-      ...process.env,
+      ...testEnv,
       ANTIGRAVITY_SIDECAR_WEB_PORT: '0',
       ANTIGRAVITY_SIDECAR_UI_TOKEN: token,
       ANTIGRAVITY_EXECUTABLE_DATA_DIR: tmpData,
       PLUGIN_DATA: tmpData,
+      AGY_PET_ENABLE_TRANSCRIPTS: '1',
+      AGY_PET_ENABLE_AGENT_ACTIONS: '0',
+      ANTIGRAVITY_PET_NO_AUTO_OVERLAY: '1',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
+  const exited = once(child, 'exit');
+  try {
   const baseUrl = await new Promise((resolveUrl, rejectUrl) => {
     let out = '';
     const timer = setTimeout(() => rejectUrl(new Error('Sidecar startup timed out')), 5000);
@@ -247,7 +257,7 @@ try {
       headers,
       body: JSON.stringify({ message: '   ' }),
     });
-    assert.equal(badNew.status, 400);
+    assert.equal(badNew.status, 403);
 
     // Verify SSE bridge client ranking: visible pane strictly beats newer hidden 0x0 pane
     const ac1 = new AbortController();
@@ -325,7 +335,11 @@ try {
 
     console.log('[PASS] Live sidecar HTTP + Auth + Care + Focus Bridge + Persistence tests');
   } finally {
+    // Request streams are terminated with the child.
+  }
+  } finally {
     child.kill('SIGTERM');
+    await exited;
   }
 } finally {
   rmSync(tmpData, { recursive: true, force: true });

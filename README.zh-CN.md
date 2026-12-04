@@ -4,10 +4,12 @@
 
 # AGY Pet (`agy-pet`)
 
+> 社区安全加固分支，非 Google 官方认证。默认关闭会话记录监控、Agent 消息及会话标题；参见 [SECURITY.md](SECURITY.md)。尚未完成实际宿主集成验证。
+
 **面向 Google Antigravity 的 Codex 同款无边框透明悬浮桌宠、1-PNG 单图动态宠、32-bit 像素舞台与多 Session 状态提醒插件。**
 
 [![Version](https://img.shields.io/badge/version-0.6.3-3b82f6.svg)](plugin.json)
-[![Platform](https://img.shields.io/badge/Antigravity-官方插件架构-10b981.svg)](plugin.json)
+[![Platform](https://img.shields.io/badge/Antigravity-社区插件架构-10b981.svg)](plugin.json)
 [![Zero Patch](https://img.shields.io/badge/客户端魔改-零补丁-8b5cf6.svg)](#项目架构)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b.svg)](LICENSE)
 
@@ -72,7 +74,7 @@
 ### 方式一：通过 Antigravity CLI 一键安装
 
 ```bash
-agy plugin install https://github.com/RZRZ-Q/agy-pet
+agy plugin install https://github.com/marspater/agy-pet
 ```
 
 ### 方式二：Git 克隆并软链安装（支持热重载）
@@ -80,7 +82,7 @@ agy plugin install https://github.com/RZRZ-Q/agy-pet
 克隆仓库并软链到 Antigravity 全局插件目录（无需重启客户端，秒级自动热加载）：
 
 ```bash
-git clone https://github.com/RZRZ-Q/agy-pet.git
+git clone https://github.com/marspater/agy-pet.git
 mkdir -p ~/.gemini/config/plugins
 ln -sfn "$(pwd)/agy-pet" ~/.gemini/config/plugins/agy-pet
 ```

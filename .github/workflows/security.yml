@@ -1,0 +1,49 @@
+name: Security verification
+on:
+  push:
+    branches: [main, 'security/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regression:
+    name: Regression tests (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Security regression tests
+        run: node --test test/security-unit.mjs test/security-http.mjs test/security-hooks.mjs
+      - name: Functional smoke tests
+        run: node test/smoke.mjs
+  native:
+    name: macOS Swift compilation
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Compile native overlay
+        run: |
+          /usr/bin/swiftc -O native/macos/PetOverlay.swift -o "$RUNNER_TEMP/agy-pet-overlay" -framework AppKit -framework WebKit -framework CoreGraphics -framework Carbon
+          test -x "$RUNNER_TEMP/agy-pet-overlay"
+          shasum -a 256 "$RUNNER_TEMP/agy-pet-overlay"
+      - name: Reject invalid native launch
+        run: |
+          if "$RUNNER_TEMP/agy-pet-overlay" --url 'https://example.invalid/' </dev/null; then
+            echo "Invalid overlay URL was accepted"
+            exit 1
+          fi

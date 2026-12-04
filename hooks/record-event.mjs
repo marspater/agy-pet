@@ -18,10 +18,11 @@ function getDataDir() {
 function processPayload(raw) {
   try {
     const ev = raw.trim() ? JSON.parse(raw) : {};
-    const convId = String(ev.conversationId || 'global');
+    const rawId = String(ev.conversationId || 'global');
+    const convId = /^[0-9a-f-]{8,}$/i.test(rawId) ? rawId : 'global';
     const eventName = String(ev.hookEventName || '');
     const dataDir = getDataDir();
-    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     const stateFile = join(dataDir, 'hook_state.json');
 
     let store = { conversations: {} };
@@ -37,7 +38,7 @@ function processPayload(raw) {
     const now = Date.now();
     let mood = prev.mood || 'idle';
     let activity = prev.activity || '';
-    let lastTool = prev.lastTool || '';
+    let lastTool = '';
 
     if (eventName === 'SessionStart') {
       mood = 'waving';
@@ -47,18 +48,18 @@ function processPayload(raw) {
       activity = 'Thinking...';
     } else if (eventName === 'PostToolUse') {
       const toolName = String(ev.toolCall?.name || '');
-      lastTool = toolName;
+      lastTool = ''; // Do not persist tool names or arguments.
       prev.toolCount = (prev.toolCount || 0) + 1;
       if (ev.error) {
         mood = 'failed';
         prev.errorCount = (prev.errorCount || 0) + 1;
-        activity = `${toolName || 'tool'} failed`;
+        activity = 'Tool failed';
       } else if (/read|search|outline|list|view|browser|grep/i.test(toolName)) {
         mood = 'review';
-        activity = `Inspecting (${toolName})`;
+        activity = 'Reviewing files';
       } else {
         mood = 'working';
-        activity = `Ran ${toolName || 'tool'}`;
+        activity = 'Using a tool';
       }
     } else if (eventName === 'PostInvocation') {
       mood = 'working';
@@ -97,7 +98,7 @@ function processPayload(raw) {
     }
 
     const tmp = `${stateFile}.tmp.${process.pid}`;
-    writeFileSync(tmp, JSON.stringify(store), 'utf8');
+    writeFileSync(tmp, JSON.stringify(store), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     renameSync(tmp, stateFile);
   } catch {
     // Never fail or block the agent loop
