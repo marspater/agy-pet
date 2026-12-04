@@ -9,6 +9,8 @@
  */
 
 import { execFileSync, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { authenticated, safeImage, imageSignature, localServiceURL, within } from './security.mjs';
 import {
   cpSync,
   existsSync,
@@ -315,7 +317,9 @@ function discoverAllPets() {
         if (found) sheetPath = found;
         else continue;
       }
-      if (!sheetPath.startsWith(petDir)) continue; // path traversal guard
+      if (!within(rootDir, petDir)) continue;
+      sheetPath = safeImage(petDir, sheetPath);
+      if (!sheetPath) continue;
 
       const rawId = String(meta.id || ent.name).replace(/[^a-zA-Z0-9_-]/g, '-');
       const id = `${source}:${rawId}`;
@@ -335,7 +339,7 @@ function discoverAllPets() {
         sheetUrl: `/api/pets/sheet?id=${encodeURIComponent(id)}`,
         accent: source === 'codex' ? '#8b5cf6' : (isSingleImage ? '#ec4899' : '#10b981'),
       };
-      nextMap.set(id, { dir: petDir, sheetPath, item });
+      nextMap.set(id, { rootDir, dir: petDir, sheetPath, item });
       sprites.push(item);
     }
   }
@@ -617,12 +621,14 @@ async function fetchLsConversations() {
   }
   const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
   const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
-  if (!lsAddr || !csrf) return [];
+  const serviceURL = localServiceURL(lsAddr);
+  if (!serviceURL || !csrf) return [];
 
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 900);
-    const res = await fetch(`http://${lsAddr}/product.v1.ConversationService/ListConversations`, {
+    const res = await fetch(serviceURL, {
+      redirect: 'error',
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -1266,7 +1272,7 @@ function execAgentApi(args, { projectId } = {}) {
   const exe = process.env.ANTIGRAVITY_AGENTAPI_EXE;
   const file = exe || 'agentapi';
   const execArgs = exe ? ['agentapi', ...args] : args;
-  const out = execFileSync(file, execArgs, { encoding: 'utf8', env }).trim();
+  const out = execFileSync(file, execArgs, { encoding: 'utf8', env, timeout: 15000, maxBuffer: 1024 * 1024 }).trim();
   if (!out) return {};
   try {
     return JSON.parse(out);
@@ -1279,9 +1285,7 @@ function execAgentApi(args, { projectId } = {}) {
 // HTTP Server
 // ---------------------------------------------------------------------------
 function validateToken(req, url) {
-  if (!UI_TOKEN) return true;
-  const provided = req.headers['x-sidecar-token'] || url.searchParams.get('token');
-  return provided === UI_TOKEN;
+  return authenticated(req, url, UI_TOKEN);
 }
 
 function readJsonBody(req) {
@@ -1328,6 +1332,8 @@ const server = createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://${BIND_HOST}:${ACTIVE_PORT || 80}`);
   const pathname = url.pathname;
 
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   try {
     if (req.method === 'GET' && pathname === '/preload.js') {
       res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -1394,8 +1400,8 @@ const server = createServer(async (req, res) => {
       }
       const ext = m[1] === 'jpeg' ? 'jpg' : m[1];
       const buf = Buffer.from(m[2], 'base64');
-      if (buf.length === 0 || buf.length > 4 * 1024 * 1024) {
-        sendJson(res, 400, { error: 'Image size must be under 4 MB.' });
+      if (!imageSignature(buf, ext) || buf.length > 4 * 1024 * 1024) {
+        sendJson(res, 400, { error: 'Image must have a valid supported image signature and be under 4 MB.' });
         return;
       }
       const displayName = String(data.name || '').trim().slice(0, 32) || 'My Pet';
@@ -1404,12 +1410,13 @@ const server = createServer(async (req, res) => {
         .replace(/[^a-z0-9_-]+/g, '-')
         .replace(/^-+|-+$/g, '')
         .slice(0, 24) || 'custom';
-      const rawId = `${slugBase}-${Date.now().toString(36).slice(-4)}`;
+      const rawId = `${slugBase}-${randomBytes(8).toString('hex')}`;
       const petsRoot = join(getPersistentDataDir(), 'pets');
       const petDir = join(petsRoot, rawId);
-      mkdirSync(petDir, { recursive: true });
+      mkdirSync(petsRoot, { recursive: true, mode: 0o700 });
+      mkdirSync(petDir, { mode: 0o700 });
       const imageFile = `image.${ext}`;
-      writeFileSync(join(petDir, imageFile), buf);
+      writeFileSync(join(petDir, imageFile), buf, { flag: 'wx', mode: 0o600 });
       writeFileSync(
         join(petDir, 'pet.json'),
         JSON.stringify(
@@ -1441,7 +1448,7 @@ const server = createServer(async (req, res) => {
       const petId = String(data.petId || '');
       const entry = discoveredSpriteMap.get(petId);
       const petsRoot = resolve(getPersistentDataDir(), 'pets');
-      if (!entry || !entry.item?.deletable || !resolve(entry.dir).startsWith(petsRoot + '/')) {
+      if (!entry || !entry.item?.deletable || !within(petsRoot, entry.dir)) {
         sendJson(res, 400, { error: 'This companion cannot be deleted.' });
         return;
       }
@@ -1462,17 +1469,18 @@ const server = createServer(async (req, res) => {
       const id = url.searchParams.get('id') || '';
       if (!discoveredSpriteMap.has(id)) discoverAllPets();
       const entry = discoveredSpriteMap.get(id);
-      if (!entry || !existsSync(entry.sheetPath)) {
+      const safePath = entry && within(entry.rootDir, entry.dir) && safeImage(entry.dir, entry.sheetPath);
+      if (!safePath) {
         res.writeHead(404);
         res.end('Spritesheet not found');
         return;
       }
-      const ext = extname(entry.sheetPath).toLowerCase();
+      const ext = extname(safePath).toLowerCase();
       res.writeHead(200, {
         'Content-Type': MIME_TYPES[ext] || 'image/webp',
-        'Cache-Control': 'private, max-age=300',
+        'Cache-Control': 'no-store',
       });
-      res.end(readFileSync(entry.sheetPath));
+      res.end(readFileSync(safePath));
       return;
     }
 
@@ -1725,7 +1733,7 @@ const server = createServer(async (req, res) => {
 
     sendJson(res, 404, { error: 'Not found' });
   } catch (err) {
-    sendJson(res, 500, { error: err?.message || String(err) });
+    sendJson(res, 500, { error: 'Internal server error' });
   }
 });
 
@@ -1735,6 +1743,7 @@ server.listen(PORT, BIND_HOST, () => {
   if (
     process.platform === 'darwin' &&
     PORT !== 0 &&
+    UI_TOKEN.trim() &&
     process.env.ANTIGRAVITY_PET_NO_AUTO_OVERLAY !== '1' &&
     readProfile().overlayAutoStart === true
   ) {
