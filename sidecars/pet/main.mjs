@@ -34,6 +34,10 @@ const BIND_HOST = '127.0.0.1';
 
 const PORT = Number.parseInt(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || process.env.PORT || '0', 10);
 const UI_TOKEN = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '';
+// Environment-only opt-ins: an authenticated HTTP client cannot enable these.
+const ENABLE_TRANSCRIPTS = process.env.AGY_PET_ENABLE_TRANSCRIPTS === '1';
+const ENABLE_AGENT_ACTIONS = process.env.AGY_PET_ENABLE_AGENT_ACTIONS === '1';
+const SHOW_SESSION_TITLES = process.env.AGY_PET_SHOW_SESSION_TITLES === '1';
 const ID_RE = /^[0-9a-f-]{8,}$/i;
 let ACTIVE_PORT = PORT;
 
@@ -364,25 +368,21 @@ function classifyToolMood(toolName) {
   return 'working';
 }
 
-function shortToolLabel(toolName, args) {
-  const n = String(toolName || '');
-  if (!n) return '';
-  if (n.includes('read_file') || n.includes('edit_file') || n.includes('write_file')) {
-    const raw = String(args?.Path || args?.path || '').replace(/^"|"$/g, '');
-    if (raw) return `${n.replace(/_/g, ' ')}: ${basename(raw)}`;
+function shortToolLabel(toolName) {
+  switch (classifyToolMood(toolName)) {
+    case 'review': return 'Reviewing files...';
+    case 'waiting': return 'Waiting...';
+    default: return 'Using a tool...';
   }
-  if (n === 'run_command') {
-    const summary = String(args?.toolSummary || '').replace(/^"|"$/g, '');
-    if (summary) return summary;
-  }
-  if (n === 'update_focus') {
-    const f = String(args?.focus || '').replace(/^"|"$/g, '');
-    if (f) return f;
-  }
-  return n.replace(/^mcp_[^_]+_/, '').replace(/_/g, ' ');
+}
+
+function privateHookActivity(mood) {
+  return ({ working: 'Working...', review: 'Reviewing files...', waiting: 'Thinking...',
+    failed: 'Hit an error', sleeping: 'Resting...', jumping: 'Done!', waving: 'Session started!' })[mood] || '';
 }
 
 function parseTranscriptState(convId) {
+  if (!ENABLE_TRANSCRIPTS) return null;
   const brainDir = findBrainConvDir(convId);
   if (!brainDir) return null;
   const tp = join(brainDir, '.system_generated', 'logs', 'transcript.jsonl');
@@ -401,7 +401,6 @@ function parseTranscriptState(convId) {
 
   let mood = 'idle';
   let activity = '';
-  let lastText = '';
   let waitingForUser = false;
   let stepCount = 0;
   let totalOutputTokens = 0;
@@ -415,8 +414,6 @@ function parseTranscriptState(convId) {
     const raw = readFileSync(tp, 'utf8');
     const lines = raw.split('\n');
     let lastStep = null;
-    let lastPendingRole = '';
-    let lastPendingType = '';
 
     for (const line of lines) {
       if (!line.trim()) continue;
@@ -441,22 +438,7 @@ function parseTranscriptState(convId) {
           contextTokens = inTok + cacheTok + outTok;
           cacheHitPct = Math.round((cacheTok / (inTok + cacheTok)) * 100);
         }
-        if (typeof obj.response === 'string' && obj.response.trim()) {
-          lastText = obj.response.replace(/\s+/g, ' ').trim().slice(0, 140);
-        } else if (typeof obj.content === 'string' && obj.content.trim()) {
-          lastText = obj.content.replace(/\s+/g, ' ').trim().slice(0, 140);
-        }
-        if (Array.isArray(obj.tool_calls)) {
-          for (const tc of obj.tool_calls) {
-            toolCallsCount++;
-            const name = tc?.name || '';
-            const args = tc?.args || {};
-            if (name === 'invoke_subagent') {
-              lastPendingRole = String(args.Role || args.role || 'Subagent').replace(/^"|"$/g, '');
-              lastPendingType = String(args.TypeName || args.typeName || '').replace(/^"|"$/g, '');
-            }
-          }
-        }
+        if (Array.isArray(obj.tool_calls)) toolCallsCount += obj.tool_calls.length;
       }
 
       // Capture spawned subagent conversationId from invoke_subagent tool output
@@ -465,10 +447,9 @@ function parseTranscriptState(convId) {
         if (m) {
           subagents.set(m[1], {
             conversationId: m[1],
-            role: lastPendingRole || 'Subagent',
-            typeName: lastPendingType || 'agent',
+            role: 'Subagent',
+            typeName: 'agent',
           });
-          lastPendingRole = '';
         }
       }
     }
@@ -485,13 +466,13 @@ function parseTranscriptState(convId) {
       } else if (lastStep.type === 'PLANNER_RESPONSE') {
         if (Array.isArray(lastStep.tool_calls) && lastStep.tool_calls.length > 0) {
           const lastTc = lastStep.tool_calls[lastStep.tool_calls.length - 1];
-          if (lastTc.name === 'ask_question') {
+          if (lastTc?.name === 'ask_question') {
             waitingForUser = true;
             mood = 'waiting';
             activity = 'Waiting for your answer...';
           } else {
             mood = ageMs > 45000 ? 'waiting' : classifyToolMood(lastTc.name);
-            activity = shortToolLabel(lastTc.name, lastTc.args);
+            activity = shortToolLabel(lastTc?.name);
           }
         } else if (lastStep.status === 'RUNNING' || ageMs < 6000) {
           mood = 'waiting';
@@ -528,12 +509,12 @@ function parseTranscriptState(convId) {
     try {
       const swarm = JSON.parse(readFileSync(swarmMembersPath, 'utf8'));
       const members = swarm?.members || {};
-      for (const [name, info] of Object.entries(members)) {
-        if (!info?.conversation_id || info.conversation_id === convId || info.killed) continue;
+      for (const info of Object.values(members)) {
+        if (!info?.conversation_id || !ID_RE.test(info.conversation_id) || info.conversation_id === convId || info.killed) continue;
         subagents.set(info.conversation_id, {
           conversationId: info.conversation_id,
-          role: name,
-          typeName: info.role || 'swarm',
+          role: 'Swarm member',
+          typeName: 'swarm',
         });
       }
     } catch {
@@ -546,7 +527,6 @@ function parseTranscriptState(convId) {
     conversationId: convId,
     mood,
     activity,
-    lastText,
     waitingForUser,
     stepCount,
     totalOutputTokens,
@@ -558,6 +538,7 @@ function parseTranscriptState(convId) {
     subagents: [...subagents.values()].slice(-6),
   };
   transcriptCache.set(convId, { mtimeMs: st.mtimeMs, size: st.size, parsed });
+  while (transcriptCache.size > 64) transcriptCache.delete(transcriptCache.keys().next().value);
   return parsed;
 }
 
@@ -641,7 +622,12 @@ async function fetchLsConversations() {
     clearTimeout(timer);
     if (!res.ok) return lsConvCache.list;
     const data = await res.json();
-    const convs = Array.isArray(data?.conversations) ? data.conversations : [];
+    const convs = (Array.isArray(data?.conversations) ? data.conversations : []).filter(c => typeof c?.id === 'string' && ID_RE.test(c.id)).slice(0, 12).map(c => ({
+      id: c.id,
+      annotations: { title: SHOW_SESSION_TITLES ? String(c.annotations?.title || '').slice(0, 160) : '' },
+      metadata: { projectId: ENABLE_AGENT_ACTIONS ? String(c.metadata?.projectId || '') : '' },
+      state: { runState: c.state?.runState, updateTime: c.state?.updateTime },
+    }));
     lsConvCache = { ts: now, list: convs };
     return convs;
   } catch {
@@ -662,7 +648,7 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
     seenIds.add(c.id);
     rawItems.push({
       id: c.id,
-      title: c.annotations?.title || c.state?.summary || `Session ${c.id.slice(0, 6)}`,
+      title: c.annotations?.title || `Session ${c.id.slice(0, 6)}`,
       projectId: c.metadata?.projectId || '',
       runState: c.state?.runState || 'RUN_STATE_IDLE',
       updateTimeMs: c.state?.updateTime ? Date.parse(c.state.updateTime) || 0 : 0,
@@ -704,7 +690,7 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
     let activity = '';
     if (hk && hkAge < trAge && hkAge < 25000) {
       mood = hk.mood || 'idle';
-      activity = hk.activity || '';
+      activity = privateHookActivity(mood);
     } else if (tr) {
       mood = tr.mood || 'idle';
       activity = tr.activity || '';
@@ -752,8 +738,7 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
           role: sub.role,
           typeName: sub.typeName,
           mood: subMood,
-          activity: subActive ? (subHk?.activity || subTr?.activity || 'Running...') : '',
-          lastText: subTr?.lastText || '',
+          activity: subActive ? (subTr?.activity || privateHookActivity(subMood) || 'Running...') : '',
           petId: fallbackPet.id,
           active: Boolean(subActive),
           updatedAt: Math.max(subHk?.updatedAt || 0, subTr?.updatedAt || 0),
@@ -778,7 +763,7 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
             kind: 'completed',
             conversationId: item.id,
             title: item.title,
-            text: tr?.lastText || '任务已完成！',
+            text: 'Task completed!',
           });
         }
       } else if (!prev.waiting && waiting) {
@@ -811,8 +796,7 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
       waiting,
       status,
       mood,
-      activity: running || waiting || hasError ? activity : (tr?.lastText || ''),
-      lastText: tr?.lastText || '',
+      activity: running || waiting || hasError ? activity : '',
       contextTokens: tr?.contextTokens || 0,
       cacheHitPct: tr?.cacheHitPct || 0,
       contextLevel: tr?.contextLevel || 'ok',
@@ -1004,14 +988,14 @@ async function buildLiveSnapshot(convId) {
 
   if (hookState && hookAge < trAge && hookAge < 25000) {
     mood = hookState.mood || 'idle';
-    activity = hookState.activity || '';
+    activity = privateHookActivity(mood);
   } else if (transcript) {
     mood = transcript.mood || 'idle';
     activity = transcript.activity || '';
   }
   if (focusedSession?.running && (mood === 'idle' || mood === 'jumping')) {
     mood = 'working';
-    activity = activity || focusedSession.title;
+    activity = activity || 'Working...';
   }
 
   // Expire celebratory/waving/failed states gracefully back to idle after a short beat
@@ -1065,6 +1049,7 @@ async function buildLiveSnapshot(convId) {
 
   return {
     conversationId: effectiveConvId || null,
+    capabilities: { transcriptMetrics: ENABLE_TRANSCRIPTS, agentActions: ENABLE_AGENT_ACTIONS, sessionTitles: SHOW_SESSION_TITLES },
     mood,
     activity,
     stats: {
@@ -1130,6 +1115,7 @@ function resolveActiveConversationId() {
     return topId;
   }
 
+  if (!ENABLE_TRANSCRIPTS) return recs[0]?.cid || '';
   // Fallback: newest modified transcript.jsonl across Antigravity brain dirs
   let bestId = recs[0]?.cid || '';
   let bestMtime = recs[0]?.updatedAt || 0;
@@ -1267,6 +1253,7 @@ process.on('SIGINT', () => { stopOverlay(false); process.exit(0); });
 // AgentAPI helper (for /_sidecar/* compatibility)
 // ---------------------------------------------------------------------------
 function execAgentApi(args, { projectId } = {}) {
+  if (!ENABLE_AGENT_ACTIONS) throw new Error('Agent actions disabled');
   const env = { ...process.env };
   if (projectId) env.ANTIGRAVITY_PROJECT_ID = projectId;
   const exe = process.env.ANTIGRAVITY_AGENTAPI_EXE;
@@ -1369,10 +1356,20 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    // Backend policy applies to both native UI and SDK compatibility endpoints.
+    if (!ENABLE_AGENT_ACTIONS && req.method === 'POST' && (
+      pathname.startsWith('/_sidecar/') || pathname === '/api/sessions/reply' || pathname === '/api/sessions/new'
+    )) {
+      sendJson(res, 403, { error: 'Agent actions disabled by local configuration' });
+      return;
+    }
+
     // Built-in /_sidecar/* routes
     if (req.method === 'POST' && pathname === '/_sidecar/get-conversation-metadata') {
       const data = await readJsonBody(req);
-      sendJson(res, 200, execAgentApi(['get-conversation-metadata', data.conversationId]));
+      const result = execAgentApi(['get-conversation-metadata', data.conversationId]);
+      // Do not return raw metadata or transcript content to the pet UI.
+      sendJson(res, 200, { conversationId: String(data.conversationId || ''), available: Boolean(result) });
       return;
     }
     if (req.method === 'POST' && pathname === '/_sidecar/send-message') {
@@ -1380,12 +1377,14 @@ const server = createServer(async (req, res) => {
       const args = ['send-message'];
       if (data.title) args.push('--title', data.title);
       args.push(data.conversationId, data.message);
-      sendJson(res, 200, execAgentApi(args, { projectId: data.projectId }));
+      execAgentApi(args, { projectId: data.projectId });
+      sendJson(res, 200, { ok: true });
       return;
     }
     if (req.method === 'POST' && pathname === '/_sidecar/new-conversation') {
       const data = await readJsonBody(req);
-      sendJson(res, 200, execAgentApi(['new-conversation', '--model', data.model || 'flash', data.message], { projectId: data.projectId }));
+      execAgentApi(['new-conversation', '--model', data.model || 'flash', data.message], { projectId: data.projectId });
+      sendJson(res, 200, { ok: true });
       return;
     }
 
@@ -1610,7 +1609,7 @@ const server = createServer(async (req, res) => {
       lsConvCache.ts = 0;
       const prev = prevSessionSnapshot.get(targetId);
       prevSessionSnapshot.set(targetId, { running: true, waiting: false, subIds: prev?.subIds || new Set() });
-      sendJson(res, 200, { ok: true, result });
+      sendJson(res, 200, { ok: true });
       return;
     }
 
@@ -1631,7 +1630,7 @@ const server = createServer(async (req, res) => {
       args.push(message);
       const result = execAgentApi(args, { projectId: projectId || undefined });
       lsConvCache.ts = 0;
-      sendJson(res, 200, { ok: true, result });
+      sendJson(res, 200, { ok: true });
       return;
     }
 

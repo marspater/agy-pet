@@ -2,19 +2,21 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
 
 const backend = fileURLToPath(new URL('../sidecars/pet/main.mjs', import.meta.url));
-async function isolatedBackend(token, fn) {
+async function isolatedBackend(token, fn, options = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'agy-http-security-'));
   writeFileSync(join(dir,'profile.json'),'{}');
+  options.seed?.(dir);
   const env = { ...process.env, HOME:dir, USERPROFILE:dir, PLUGIN_DATA:dir,
     ANTIGRAVITY_EXECUTABLE_DATA_DIR:dir, ANTIGRAVITY_SIDECAR_WEB_PORT:'0',
-    ANTIGRAVITY_PET_NO_AUTO_OVERLAY:'1', ANTIGRAVITY_SIDECAR_UI_TOKEN:token };
+    ANTIGRAVITY_PET_NO_AUTO_OVERLAY:'1', ANTIGRAVITY_SIDECAR_UI_TOKEN:token,
+    AGY_PET_ENABLE_TRANSCRIPTS: options.transcripts ? '1' : '0', AGY_PET_ENABLE_AGENT_ACTIONS:'0', AGY_PET_SHOW_SESSION_TITLES:'0' };
   for (const k of ['ANTIGRAVITY_LS_ADDRESS','ANTIGRAVITY_CSRF_TOKEN','ANTIGRAVITY_AGENTAPI_EXE','ANTIGRAVITY_CONVERSATION_ID','NODE_OPTIONS','NODE_PATH']) delete env[k];
   const child = spawn(process.execPath,[backend],{ env, stdio:['ignore','pipe','pipe'] });
   const exited = once(child,'exit');
@@ -48,4 +50,39 @@ test('header required on mutations; bogus uploads rejected', async()=>{
     assert.equal(bad.headers.get('referrer-policy'),'no-referrer');
     assert.equal(bad.headers.get('x-content-type-options'),'nosniff');
   });
+});
+
+const cid = '22222222-3333-4444-5555-666666666666';
+const secret = 'PRIVATE_FIXTURE_DO_NOT_EXPOSE';
+function seed(dir) {
+  const logs = join(dir,'brain',cid,'.system_generated','logs');
+  mkdirSync(logs,{recursive:true});
+  writeFileSync(join(logs,'transcript.jsonl'),JSON.stringify({
+    type:'PLANNER_RESPONSE',input_tokens:1000,cache_read_tokens:2000,output_tokens:100,
+    response:secret,tool_calls:[{name:'run_command',args:{toolSummary:secret}}]
+  })+'\n');
+  writeFileSync(join(dir,'hook_state.json'),JSON.stringify({conversations:{[cid]:{
+    mood:'working',activity:secret,lastEvent:'PostToolUse',updatedAt:Date.now()
+  }}}));
+}
+test('privacy defaults disable transcript metrics and all agent endpoints', async()=>{
+  await isolatedBackend('test-only-token', async base=>{
+    const headers={'X-Sidecar-Token':'test-only-token'};
+    const state=await (await fetch(base+'/api/state?conversationId='+cid,{headers})).json();
+    assert.equal(state.capabilities.transcriptMetrics,false);
+    assert.equal(state.capabilities.agentActions,false);
+    assert.equal(state.stats.contextTokens,0);
+    assert.equal(JSON.stringify(state).includes(secret),false);
+    for(const route of ['/api/sessions/reply','/api/sessions/new','/_sidecar/send-message','/_sidecar/new-conversation','/_sidecar/get-conversation-metadata'])
+      assert.equal((await post(base,route,headers)).status,403);
+  },{seed});
+});
+test('opt-in transcript metrics do not expose response or tool-argument text', async()=>{
+  await isolatedBackend('test-only-token',async base=>{
+    const headers={'X-Sidecar-Token':'test-only-token'};
+    const state=await (await fetch(base+'/api/state?conversationId='+cid,{headers})).json();
+    assert.equal(state.capabilities.transcriptMetrics,true);
+    assert.equal(state.stats.contextTokens,3100);
+    assert.equal(JSON.stringify(state).includes(secret),false);
+  },{seed,transcripts:true});
 });

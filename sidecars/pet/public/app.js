@@ -277,6 +277,7 @@
   async function sendQuickReply(session, text) {
     const msg = String(text || '').trim();
     if (!msg || !session?.id) return;
+    if (!currentSnapshot?.capabilities?.agentActions) { showToast(t('agentActionsDisabled'), 3200); return; }
     // Optimistic UI feedback immediately before roundtrip completes!
     optimisticSent.set(session.id, Date.now() + 6000);
     if (activeAlert && (activeAlert.conversationId === session.id || activeAlert.parentConversationId === session.id)) {
@@ -285,7 +286,6 @@
     openReplySessionId = '';
     postNative({ type: 'focusInput', active: false });
     if (currentSnapshot) renderBannerDeck(currentSnapshot, { force: true });
-    showToast(t('toastReplySent', { title: (session.title || '').slice(0, 16) }), 2000);
 
     try {
       await apiPost('/api/sessions/reply', {
@@ -293,6 +293,7 @@
         projectId: session.projectId || '',
         message: msg,
       });
+      showToast(t('toastReplySent', { title: (session.title || '').slice(0, 16) }), 2000);
       await pollState();
     } catch (err) {
       optimisticSent.delete(session.id);
@@ -304,11 +305,11 @@
   async function startNewBackgroundTask(text) {
     const msg = String(text || '').trim();
     if (!msg) return;
+    if (!currentSnapshot?.capabilities?.agentActions) { showToast(t('agentActionsDisabled'), 3200); return; }
     const focused = (currentSnapshot?.sessions || []).find((s) => s.isFocused) || (currentSnapshot?.sessions || [])[0];
     composeNewOpen = false;
     postNative({ type: 'focusInput', active: false });
     terrarium.triggerTransient('working', 2.4, '');
-    showToast(t('toastTaskStarted'), 2200);
     if (currentSnapshot) renderBannerDeck(currentSnapshot, { force: true });
 
     try {
@@ -316,6 +317,7 @@
         message: msg,
         projectId: focused?.projectId || '',
       });
+      showToast(t('toastTaskStarted'), 2200);
       setTimeout(() => pollState(), 700);
     } catch (err) {
       showToast(`Error: ${err.message}`, 2400);
@@ -1966,17 +1968,17 @@
     const desc = hatchInputEl.value.trim() || 'cute cyberpunk pixel shiba wearing sunglasses';
     const prompt = `Use the hatch-pet skill to hatch a new custom companion pet for AGY Pet: "${desc}"`;
     closeDrawer();
-    if (window.sidecar?.agent?.sendMessage && convId()) {
+    if (currentSnapshot?.capabilities?.agentActions && convId()) {
       try {
-        await window.sidecar.agent.sendMessage(prompt, convId());
+        await apiPost('/api/sessions/reply', { conversationId: convId(), message: prompt });
         showToast(t('toastHatchSent'), 2600);
         return;
       } catch {}
     }
     try {
       await navigator.clipboard.writeText(prompt);
-    } catch {}
-    showToast(t('toastHatchCopied'), 2600);
+      showToast(t('toastHatchCopied'), 2600);
+    } catch { showToast(t('hatchCopyFailed'), 3200); }
   }
 
   $('btn-do-hatch').addEventListener('click', triggerHatch);

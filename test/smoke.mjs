@@ -72,6 +72,8 @@ try {
       ANTIGRAVITY_SIDECAR_UI_TOKEN: token,
       ANTIGRAVITY_EXECUTABLE_DATA_DIR: tmpData,
       PLUGIN_DATA: tmpData,
+      AGY_PET_ENABLE_TRANSCRIPTS: '1',
+      AGY_PET_ENABLE_AGENT_ACTIONS: '0',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -247,7 +249,7 @@ try {
       headers,
       body: JSON.stringify({ message: '   ' }),
     });
-    assert.equal(badNew.status, 400);
+    assert.equal(badNew.status, 403);
 
     // Verify SSE bridge client ranking: visible pane strictly beats newer hidden 0x0 pane
     const ac1 = new AbortController();
