@@ -23,6 +23,7 @@
 
   const urlParams = new URLSearchParams(location.search);
   let readToken = '';
+  let readTokenAt = 0;
   let readTokenRequest = null;
   const isOverlay = urlParams.get('overlay') === '1';
   const isSidecarIframe = window.parent && window.parent !== window;
@@ -143,10 +144,11 @@
   }
 
   async function ensureReadToken() {
-    if (readToken) return readToken;
+    if (readToken && Date.now() - readTokenAt < 30000) return readToken;
     if (!readTokenRequest) readTokenRequest = apiGet('/api/read-token').then(result => {
       readToken = typeof result.token === 'string' ? result.token : '';
       if (!readToken) throw new Error('Read token unavailable');
+      readTokenAt = Date.now();
       return readToken;
     }).finally(() => { readTokenRequest = null; });
     return readTokenRequest;
@@ -419,6 +421,7 @@
         } catch {}
       };
       es.onerror = () => {
+        readTokenAt = 0; // A backend restart invalidates scoped tokens.
         if (activeEs === es) activeEs = null;
         es.close();
         if (!sseSuperseded && !sseRetryTimer) {

@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
+import { createServer } from 'node:http';
 
 const backend = fileURLToPath(new URL('../sidecars/pet/main.mjs', import.meta.url));
 async function isolatedBackend(token, fn, options = {}) {
@@ -18,6 +19,7 @@ async function isolatedBackend(token, fn, options = {}) {
     ANTIGRAVITY_PET_NO_AUTO_OVERLAY:'1', ANTIGRAVITY_SIDECAR_UI_TOKEN:token,
     AGY_PET_ENABLE_TRANSCRIPTS: options.transcripts ? '1' : '0', AGY_PET_ENABLE_AGENT_ACTIONS:'0', AGY_PET_SHOW_SESSION_TITLES:'0', AGY_PET_ENABLE_HOST_SDK:'0' };
   for (const k of ['ANTIGRAVITY_LS_ADDRESS','ANTIGRAVITY_CSRF_TOKEN','ANTIGRAVITY_AGENTAPI_EXE','ANTIGRAVITY_CONVERSATION_ID','NODE_OPTIONS','NODE_PATH']) delete env[k];
+  Object.assign(env, options.env || {});
   const child = spawn(process.execPath,[backend],{ env, stdio:['ignore','pipe','pipe'] });
   const exited = once(child,'exit');
   try {
@@ -128,4 +130,47 @@ test('full auth token never works in resource URLs; read token cannot mutate',as
     assert.equal((await post(base,'/api/interact',{'X-Sidecar-Token':result.token})).status,401);
     assert.ok((await fetch(base+'/')).headers.get('content-security-policy').includes("connect-src 'self'"));
   });
+});
+
+test('bundled passive preload ignores installed host SDK until explicitly enabled',async()=>{
+  const seed=dir=>{
+    const sdk=join(dir,'.gemini','config','node_modules','sidecar_sdk');mkdirSync(sdk,{recursive:true});
+    writeFileSync(join(sdk,'preload.js'),'/* EXTERNAL_SDK_FIXTURE */');
+  };
+  await isolatedBackend('test-only-token',async base=>{
+    assert.equal((await (await fetch(base+'/preload.js')).text()).includes('EXTERNAL_SDK_FIXTURE'),false);
+  },{seed});
+  await isolatedBackend('test-only-token',async base=>{
+    assert.equal((await (await fetch(base+'/preload.js')).text()).includes('EXTERNAL_SDK_FIXTURE'),true);
+  },{seed,env:{AGY_PET_ENABLE_HOST_SDK:'1'}});
+});
+test('language service sends local credentials directly and does not follow redirects',async()=>{
+  let original=0, redirected=0;
+  const destination=createServer((req,res)=>{redirected++;res.end('{}');});
+  destination.listen(0,'127.0.0.1');await once(destination,'listening');
+  const service=createServer((req,res)=>{
+    original++;
+    assert.equal(req.headers['x-antigravity-csrf-token'],'fixture-csrf');
+    res.writeHead(302,{Location:'http://127.0.0.1:'+destination.address().port+'/redirect'});res.end();
+  });
+  service.listen(0,'127.0.0.1');await once(service,'listening');
+  try{
+    await isolatedBackend('test-only-token',async base=>{
+      const response=await fetch(base+'/api/state',{headers:{'X-Sidecar-Token':'test-only-token'}});
+      assert.equal(response.status,200);
+      assert.ok(original>=1);assert.equal(redirected,0);
+    },{env:{ANTIGRAVITY_LS_ADDRESS:'127.0.0.1:'+service.address().port,ANTIGRAVITY_CSRF_TOKEN:'fixture-csrf'}});
+  }finally{await Promise.all([new Promise(r=>service.close(r)),new Promise(r=>destination.close(r))]);}
+});
+test('opt-in agent requests reject unsafe inputs before any executable is resolved',async()=>{
+  await isolatedBackend('test-only-token',async base=>{
+    const headers={'X-Sidecar-Token':'test-only-token','Content-Type':'application/json'};
+    for(const [route,body] of [
+      ['/api/sessions/reply',{conversationId:'--help',message:'test'}],
+      ['/api/sessions/new',{message:'--help'}],
+      ['/_sidecar/new-conversation',{message:'test',model:'--help'}],
+      ['/_sidecar/send-message',{conversationId:'--help',message:'test'}],
+      ['/_sidecar/get-conversation-metadata',{conversationId:'--help'}]
+    ]) assert.equal((await fetch(base+route,{method:'POST',headers,body:JSON.stringify(body)})).status,400);
+  },{env:{AGY_PET_ENABLE_AGENT_ACTIONS:'1'}});
 });

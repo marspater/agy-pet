@@ -24,7 +24,7 @@ function fixture(fn) {
     writeFileSync(join(cwd,'hooks','record-event.mjs'), "import {writeFileSync} from 'node:fs'; writeFileSync("+JSON.stringify(marker)+",'bad');");
     const env = {...process.env, HOME:home, USERPROFILE:home, PLUGIN_DATA:data};
     for(const k of ['PLUGIN_ROOT','AGY_PLUGIN_ROOT','NODE_OPTIONS','NODE_PATH']) delete env[k];
-    const run = (extra={}) => spawnSync(process.execPath,['-e',source],{cwd,env:{...env,...extra},input,encoding:'utf8',timeout:5000});
+    const run = (extra={}, payload=input) => spawnSync(process.execPath,['-e',source],{cwd,env:{...env,...extra},input:payload,encoding:'utf8',timeout:5000});
     fn({dir,home,cwd,data,marker,run});
   } finally { rmSync(dir,{recursive:true,force:true}); }
 }
@@ -48,4 +48,9 @@ test('legacy plugin installation never executes a hook',()=>fixture(({home,cwd,m
   mkdirSync(legacy,{recursive:true});
   writeFileSync(join(legacy,'record-event.mjs'),"import {writeFileSync} from 'node:fs';writeFileSync("+JSON.stringify(marker)+",'bad');");
   const r=run();assert.equal(r.status,0,r.stderr);assert.equal(r.stdout.trim(),'{}');assert.equal(existsSync(marker),false);
+}));
+
+test('oversized lifecycle input never resumes parsing a later JSON suffix',()=>fixture(({data,run})=>{
+  const r=run({PLUGIN_ROOT:root},' '.repeat(1048577)+input);
+  assert.equal(r.status,0,r.stderr);assert.equal(r.stdout.trim(),'{}');assert.equal(existsSync(join(data,'hook_state.json')),false);
 }));

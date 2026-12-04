@@ -1530,7 +1530,7 @@ const server = createServer(async (req, res) => {
       const entry = discoveredSpriteMap.get(id);
       const safePath = entry && within(entry.rootDir, entry.dir) && safeImage(entry.dir, entry.sheetPath);
       const bytes = safePath && readContainedFile(entry.dir, safePath, 16 * 1024 * 1024);
-      if (!bytes) {
+      if (!bytes || !imageSignature(bytes, extname(safePath).slice(1).toLowerCase())) {
         res.writeHead(404);
         res.end('Spritesheet not found');
         return;
