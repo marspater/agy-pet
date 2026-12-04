@@ -22,7 +22,8 @@
   const ALERT_PRIORITY = { error: 4, waiting: 3, completed: 2, subagent: 1 };
 
   const urlParams = new URLSearchParams(location.search);
-  const urlToken = window.__AGY_OVERLAY_TOKEN || urlParams.get('token') || '';
+  let readToken = '';
+  let readTokenRequest = null;
   const isOverlay = urlParams.get('overlay') === '1';
   const isSidecarIframe = window.parent && window.parent !== window;
   const convId = () => window.sidecar?.conversationId || urlParams.get('conversationId') || '';
@@ -130,15 +131,25 @@
   }
 
   function withTokenUrl(path) {
-    if (!urlToken) return path;
+    if (!readToken) return path;
     const sep = path.includes('?') ? '&' : '?';
-    return `${path}${sep}token=${encodeURIComponent(urlToken)}`;
+    return `${path}${sep}token=${encodeURIComponent(readToken)}`;
   }
 
   async function apiGet(path) {
     const res = await window.sidecar.fetch(path, { method: 'GET' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json();
+  }
+
+  async function ensureReadToken() {
+    if (readToken) return readToken;
+    if (!readTokenRequest) readTokenRequest = apiGet('/api/read-token').then(result => {
+      readToken = typeof result.token === 'string' ? result.token : '';
+      if (!readToken) throw new Error('Read token unavailable');
+      return readToken;
+    }).finally(() => { readTokenRequest = null; });
+    return readTokenRequest;
   }
 
   async function apiPost(path, body = {}) {
@@ -227,10 +238,6 @@
     document.documentElement.dataset.theme = isLightTheme ? 'light' : 'dark';
     terrarium.setTheme(!isLightTheme, !isOverlay && lum !== null ? bgRaw : '');
   }
-
-  window.addEventListener('message', (e) => {
-    if (e.data?.type === 'theme-change') requestAnimationFrame(syncTheme);
-  });
 
   if (window.matchMedia) {
     const mq = window.matchMedia('(prefers-color-scheme: light)');
@@ -327,7 +334,7 @@
   // -------------------------------------------------------------------------
   // Sidecar Host SSE + Poll-Fallback Bridge (<5ms jump from Floating Overlay)
   // -------------------------------------------------------------------------
-  const bridgeId = isSidecarIframe && !isOverlay
+  const bridgeId = isSidecarIframe && !isOverlay && typeof window.sidecar?.ui?.toggleConversation === 'function'
     ? `b_${Math.random().toString(36).slice(2, 10)}`
     : '';
   const isPaneVisible = () => window.innerWidth > 0 && window.innerHeight > 0;
@@ -383,7 +390,12 @@
       }
     };
 
-    const connectBridge = () => {
+    const connectBridge = async () => {
+      if (activeEs || sseSuperseded) return;
+      try { await ensureReadToken(); } catch {
+        if (!sseRetryTimer) sseRetryTimer = setTimeout(() => { sseRetryTimer = null; connectBridge(); },3000);
+        return;
+      }
       if (activeEs || sseSuperseded) return;
       const qs = new URLSearchParams({
         bridgeId,
@@ -1849,6 +1861,8 @@
 
   async function pollState() {
     try {
+      await ensureReadToken();
+      syncTheme();
       const qs = new URLSearchParams({ conversationId: convId() });
       if (bridgeId) {
         qs.set('bridgeId', bridgeId);

@@ -4,13 +4,12 @@ import { relative, isAbsolute, sep, extname } from 'node:path';
 
 const IMAGE_EXTENSIONS = new Set(['.png', '.webp', '.jpg', '.jpeg']);
 
-export function authenticated(req, url, expected) {
+export function authenticated(req, url, expected, readOnly = false) {
   if (typeof expected !== 'string' || !expected.trim()) return false;
-  // Images and EventSource cannot reliably supply custom headers. Only these
-  // read-only routes may use URL tokens; all other APIs require a header.
-  const queryAllowed = req.method === 'GET' &&
+  const readRoute = req.method === 'GET' &&
     ['/api/pets/sheet', '/api/ui/events'].includes(url.pathname);
-  const token = req.headers['x-sidecar-token'] ?? (queryAllowed ? url.searchParams.get('token') : null);
+  if (readOnly && !readRoute) return false;
+  const token = req.headers['x-sidecar-token'] ?? (readOnly ? url.searchParams.get('token') : null);
   if (typeof token !== 'string') return false;
   const a = Buffer.from(token), b = Buffer.from(expected);
   return a.length === b.length && timingSafeEqual(a, b);
@@ -52,7 +51,7 @@ export function localServiceURL(address) {
  * ordinary symlink escapes. A concurrently malicious ancestor directory
  * remains outside the guarantees of portable Node filesystem APIs.
  */
-export function readContainedFile(root, target, maxBytes) {
+export function readContainedSnapshot(root, target, maxBytes) {
   const path = within(root, target);
   if (!path) return null;
   let fd;
@@ -70,9 +69,13 @@ export function readContainedFile(root, target, maxBytes) {
       if (total > maxBytes) return null;
       chunks.push(buf.subarray(0,n));
     }
-    return Buffer.concat(chunks,total);
+    return { bytes: Buffer.concat(chunks,total), stat };
   } catch { return null; }
   finally { if (fd !== undefined) closeSync(fd); }
+}
+
+export function readContainedFile(root, target, maxBytes) {
+  return readContainedSnapshot(root,target,maxBytes)?.bytes ?? null;
 }
 
 const PROFILE_ID = /^(?:builtin|codex|hatched|custom):[a-zA-Z0-9_-]{1,128}$/;
@@ -103,4 +106,14 @@ export function sanitizeProfile(raw) {
     petScale: clamp(p.petScale,1,0.6,1.65),
     seenStepCount: [...steps],
   };
+}
+
+/** Reject CLI option injection without relying on undocumented -- semantics. */
+export function validAgentInput(value, limit = 16000) {
+  return typeof value === 'string' && value.trim().length > 0 &&
+    value.length <= limit && !value.trimStart().startsWith('-') && !value.includes('\0');
+}
+export function validProjectId(value) {
+  return value == null || value === '' ||
+    (typeof value === 'string' && /^[a-zA-Z0-9._-]{1,128}$/.test(value) && !value.startsWith('-'));
 }

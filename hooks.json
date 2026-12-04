@@ -3,14 +3,14 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "node -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,r='';process.stdin.setEncoding('utf8');process.stdin.on('data',function(c){r+=c});process.stdin.on('end',function(){for(var d of[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,p.join(o.homedir(),'.gemini','config','plugins','agy-pet'),p.join(o.homedir(),'.gemini','config','plugins','antigravity-pet')]){if(d&&p.isAbsolute(d)){try{var b=f.realpathSync(d),s=f.realpathSync(p.join(b,'hooks','record-event.mjs')),q=p.relative(b,s);if(q&&q!=='..'&&!q.startsWith('..'+p.sep)&&!p.isAbsolute(q)&&f.statSync(s).isFile()){globalThis.__PET_HOOK_RAW=r;import(u.pathToFileURL(s).href).catch(function(){process.stdout.write('{}\\n')});return;}}catch{}}}process.stdout.write('{}\\n');});\"",
+        "command": "node -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,r='';process.stdin.setEncoding('utf8');process.stdin.on('data',function(c){if(r.length+c.length<=1048576)r+=c;else r=' '});process.stdin.on('end',function(){for(var d of[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,p.join(o.homedir(),'.gemini','config','plugins','agy-pet')]){if(d&&p.isAbsolute(d)){try{var b=f.realpathSync(d),s=f.realpathSync(p.join(b,'hooks','record-event.mjs')),q=p.relative(b,s);if(q&&q!=='..'&&!q.startsWith('..'+p.sep)&&!p.isAbsolute(q)&&f.statSync(s).isFile()){globalThis.__PET_HOOK_RAW=r;import(u.pathToFileURL(s).href).catch(function(){process.stdout.write('{}\\n')});return;}}catch{}}}process.stdout.write('{}\\n');});\"",
         "timeout": 2
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "node -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,r='';process.stdin.setEncoding('utf8');process.stdin.on('data',function(c){r+=c});process.stdin.on('end',function(){for(var d of[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,p.join(o.homedir(),'.gemini','config','plugins','agy-pet'),p.join(o.homedir(),'.gemini','config','plugins','antigravity-pet')]){if(d&&p.isAbsolute(d)){try{var b=f.realpathSync(d),s=f.realpathSync(p.join(b,'hooks','record-event.mjs')),q=p.relative(b,s);if(q&&q!=='..'&&!q.startsWith('..'+p.sep)&&!p.isAbsolute(q)&&f.statSync(s).isFile()){globalThis.__PET_HOOK_RAW=r;import(u.pathToFileURL(s).href).catch(function(){process.stdout.write('{}\\n')});return;}}catch{}}}process.stdout.write('{}\\n');});\"",
+        "command": "node -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,r='';process.stdin.setEncoding('utf8');process.stdin.on('data',function(c){if(r.length+c.length<=1048576)r+=c;else r=' '});process.stdin.on('end',function(){for(var d of[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,p.join(o.homedir(),'.gemini','config','plugins','agy-pet')]){if(d&&p.isAbsolute(d)){try{var b=f.realpathSync(d),s=f.realpathSync(p.join(b,'hooks','record-event.mjs')),q=p.relative(b,s);if(q&&q!=='..'&&!q.startsWith('..'+p.sep)&&!p.isAbsolute(q)&&f.statSync(s).isFile()){globalThis.__PET_HOOK_RAW=r;import(u.pathToFileURL(s).href).catch(function(){process.stdout.write('{}\\n')});return;}}catch{}}}process.stdout.write('{}\\n');});\"",
         "timeout": 2
       }
     ],
@@ -20,7 +20,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,r='';process.stdin.setEncoding('utf8');process.stdin.on('data',function(c){r+=c});process.stdin.on('end',function(){for(var d of[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,p.join(o.homedir(),'.gemini','config','plugins','agy-pet'),p.join(o.homedir(),'.gemini','config','plugins','antigravity-pet')]){if(d&&p.isAbsolute(d)){try{var b=f.realpathSync(d),s=f.realpathSync(p.join(b,'hooks','record-event.mjs')),q=p.relative(b,s);if(q&&q!=='..'&&!q.startsWith('..'+p.sep)&&!p.isAbsolute(q)&&f.statSync(s).isFile()){globalThis.__PET_HOOK_RAW=r;import(u.pathToFileURL(s).href).catch(function(){process.stdout.write('{}\\n')});return;}}catch{}}}process.stdout.write('{}\\n');});\"",
+            "command": "node -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,r='';process.stdin.setEncoding('utf8');process.stdin.on('data',function(c){if(r.length+c.length<=1048576)r+=c;else r=' '});process.stdin.on('end',function(){for(var d of[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,p.join(o.homedir(),'.gemini','config','plugins','agy-pet')]){if(d&&p.isAbsolute(d)){try{var b=f.realpathSync(d),s=f.realpathSync(p.join(b,'hooks','record-event.mjs')),q=p.relative(b,s);if(q&&q!=='..'&&!q.startsWith('..'+p.sep)&&!p.isAbsolute(q)&&f.statSync(s).isFile()){globalThis.__PET_HOOK_RAW=r;import(u.pathToFileURL(s).href).catch(function(){process.stdout.write('{}\\n')});return;}}catch{}}}process.stdout.write('{}\\n');});\"",
             "timeout": 2
           }
         ]
@@ -29,7 +29,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "node -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,r='';process.stdin.setEncoding('utf8');process.stdin.on('data',function(c){r+=c});process.stdin.on('end',function(){for(var d of[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,p.join(o.homedir(),'.gemini','config','plugins','agy-pet'),p.join(o.homedir(),'.gemini','config','plugins','antigravity-pet')]){if(d&&p.isAbsolute(d)){try{var b=f.realpathSync(d),s=f.realpathSync(p.join(b,'hooks','record-event.mjs')),q=p.relative(b,s);if(q&&q!=='..'&&!q.startsWith('..'+p.sep)&&!p.isAbsolute(q)&&f.statSync(s).isFile()){globalThis.__PET_HOOK_RAW=r;import(u.pathToFileURL(s).href).catch(function(){process.stdout.write('{}\\n')});return;}}catch{}}}process.stdout.write('{}\\n');});\"",
+        "command": "node -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,r='';process.stdin.setEncoding('utf8');process.stdin.on('data',function(c){if(r.length+c.length<=1048576)r+=c;else r=' '});process.stdin.on('end',function(){for(var d of[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,p.join(o.homedir(),'.gemini','config','plugins','agy-pet')]){if(d&&p.isAbsolute(d)){try{var b=f.realpathSync(d),s=f.realpathSync(p.join(b,'hooks','record-event.mjs')),q=p.relative(b,s);if(q&&q!=='..'&&!q.startsWith('..'+p.sep)&&!p.isAbsolute(q)&&f.statSync(s).isFile()){globalThis.__PET_HOOK_RAW=r;import(u.pathToFileURL(s).href).catch(function(){process.stdout.write('{}\\n')});return;}}catch{}}}process.stdout.write('{}\\n');});\"",
         "timeout": 2
       }
     ]

@@ -16,7 +16,7 @@ async function isolatedBackend(token, fn, options = {}) {
   const env = { ...process.env, HOME:dir, USERPROFILE:dir, PLUGIN_DATA:dir,
     ANTIGRAVITY_EXECUTABLE_DATA_DIR:dir, ANTIGRAVITY_SIDECAR_WEB_PORT:'0',
     ANTIGRAVITY_PET_NO_AUTO_OVERLAY:'1', ANTIGRAVITY_SIDECAR_UI_TOKEN:token,
-    AGY_PET_ENABLE_TRANSCRIPTS: options.transcripts ? '1' : '0', AGY_PET_ENABLE_AGENT_ACTIONS:'0', AGY_PET_SHOW_SESSION_TITLES:'0' };
+    AGY_PET_ENABLE_TRANSCRIPTS: options.transcripts ? '1' : '0', AGY_PET_ENABLE_AGENT_ACTIONS:'0', AGY_PET_SHOW_SESSION_TITLES:'0', AGY_PET_ENABLE_HOST_SDK:'0' };
   for (const k of ['ANTIGRAVITY_LS_ADDRESS','ANTIGRAVITY_CSRF_TOKEN','ANTIGRAVITY_AGENTAPI_EXE','ANTIGRAVITY_CONVERSATION_ID','NODE_OPTIONS','NODE_PATH']) delete env[k];
   const child = spawn(process.execPath,[backend],{ env, stdio:['ignore','pipe','pipe'] });
   const exited = once(child,'exit');
@@ -113,5 +113,19 @@ test('invalid pet selection and conversation keys do not persist arbitrary field
     const state=await (await fetch(base+'/api/interact',{method:'POST',headers,body:JSON.stringify({action:'select-pet',petId:'../../secret',conversationId:'__proto__'})})).json();
     assert.ok(state.pets.some(p=>p.id===state.profile.activePetId));
     assert.notEqual(state.conversationId,'__proto__');
+  });
+});
+
+test('full auth token never works in resource URLs; read token cannot mutate',async()=>{
+  await isolatedBackend('test-only-token',async base=>{
+    const headers={'X-Sidecar-Token':'test-only-token'};
+    const result=await (await fetch(base+'/api/read-token',{headers})).json();
+    assert.match(result.token,/^[0-9a-f]{64}$/);
+    assert.notEqual(result.token,'test-only-token');
+    assert.equal((await fetch(base+'/api/pets/sheet?token=test-only-token')).status,401);
+    assert.equal((await fetch(base+'/api/pets/sheet?token='+result.token)).status,404);
+    for(const route of ['/api/state','/api/read-token'])assert.equal((await fetch(base+route,{headers:{'X-Sidecar-Token':result.token}})).status,401);
+    assert.equal((await post(base,'/api/interact',{'X-Sidecar-Token':result.token})).status,401);
+    assert.ok((await fetch(base+'/')).headers.get('content-security-policy').includes("connect-src 'self'"));
   });
 });

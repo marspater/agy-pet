@@ -42,3 +42,10 @@ test('hook symlink escaping plugin root is rejected',{skip:process.platform==='w
   const plugin=join(dir,'plugin');mkdirSync(join(plugin,'hooks'),{recursive:true});symlinkSync(join(cwd,'hooks','record-event.mjs'),join(plugin,'hooks','record-event.mjs'));
   const r=run({PLUGIN_ROOT:plugin}); assert.equal(r.status,0,r.stderr); assert.equal(r.stdout.trim(),'{}'); assert.equal(existsSync(marker),false);
 }));
+
+test('legacy plugin installation never executes a hook',()=>fixture(({home,cwd,marker,run})=>{
+  const legacy=join(home,'.gemini','config','plugins','antigravity-pet','hooks');
+  mkdirSync(legacy,{recursive:true});
+  writeFileSync(join(legacy,'record-event.mjs'),"import {writeFileSync} from 'node:fs';writeFileSync("+JSON.stringify(marker)+",'bad');");
+  const r=run();assert.equal(r.status,0,r.stderr);assert.equal(r.stdout.trim(),'{}');assert.equal(existsSync(marker),false);
+}));
