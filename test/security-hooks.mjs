@@ -40,6 +40,12 @@ test('trusted absolute root still records event',()=>fixture(({data,marker,run})
   const r=run({PLUGIN_ROOT:root}); assert.equal(r.status,0,r.stderr); assert.equal(r.stdout.trim(),'{}'); assert.equal(existsSync(marker),false);
   assert.equal(readHookRecords(data).get('11111111-2222-3333-4444-555555555555').mood,'waving');
 }));
+test('Stop is fully idle only when the host says so',()=>fixture(({data,run})=>{
+  for(const [fullyIdle,expected] of [[true,true],[false,false],[undefined,false]]){
+    run({PLUGIN_ROOT:root},JSON.stringify({conversationId:'11111111-2222',hookEventName:'Stop',fullyIdle}));
+    assert.equal(readHookRecords(data).get('11111111-2222').fullyIdle,expected);
+  }
+}));
 test('hook symlink escaping plugin root is rejected',{skip:process.platform==='win32'},()=>fixture(({dir,cwd,marker,run})=>{
   const plugin=join(dir,'plugin');mkdirSync(join(plugin,'hooks'),{recursive:true});symlinkSync(join(cwd,'hooks','record-event.mjs'),join(plugin,'hooks','record-event.mjs'));
   const r=run({PLUGIN_ROOT:plugin}); assert.equal(r.status,0,r.stderr); assert.equal(r.stdout.trim(),'{}'); assert.equal(existsSync(marker),false);

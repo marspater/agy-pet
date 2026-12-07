@@ -229,6 +229,69 @@ test('a Stop hook ends a turn when the service went silent while running',()=>on
     assert.deepEqual(state.alerts.map(a=>a.kind),['completed']);
   },{env,seed:dir=>{data=dir;}});
 }));
+/** Like the host: a plain list has no agent-started conversations, a list by parent has only those. */
+async function familyService(fn) {
+  const host={parent:'RUN_STATE_RUNNING',children:[],childCalls:0}; // children: [runState, minutes since last activity]
+  const service=createServer(async(req,res)=>{
+    let body='';for await(const chunk of req) body+=chunk;
+    const parentConversationId=JSON.parse(body).parentConversationId;
+    if(parentConversationId) host.childCalls++;
+    const conversations=parentConversationId
+      ? host.children.map(([runState,age],i)=>({id:`aaaaaaaa-0000-0000-0000-00000000000${i}`,metadata:{parentConversationId},state:{runState,updateTime:new Date(Date.now()-age*60000).toISOString()}}))
+      : [{id:cid,state:{runState:host.parent}}];
+    res.end(JSON.stringify({conversations}));
+  });
+  service.listen(0,'127.0.0.1');await once(service,'listening');
+  try{ await fn(host,{ANTIGRAVITY_LS_ADDRESS:'127.0.0.1:'+service.address().port,ANTIGRAVITY_CSRF_TOKEN:'fixture-csrf'}); }
+  finally{ service.closeAllConnections(); await new Promise(r=>service.close(r)); }
+}
+async function pollUntil(base,done,ms=12000) {
+  const states=[];
+  for(const end=Date.now()+ms;Date.now()<end;await pause(150)){ states.push(await pollState(base)); if(done(states.at(-1))) return states; }
+  assert.fail('Timed out, last session: '+JSON.stringify(states.at(-1).sessions[0]));
+}
+const stopEvent=(dir,fullyIdle)=>writeHookRecord(dir,cid,{mood:'jumping',lastEvent:'Stop',fullyIdle,updatedAt:Date.now()});
+for(const [name,hook,child] of [
+  ['a subagent is running',true,['RUN_STATE_RUNNING',0]],
+  ['a subagent waits for its own command',true,['RUN_STATE_IDLE',10]],
+  ['a subagent is running and the Stop hook was lost',false,['RUN_STATE_RUNNING',0]],
+]) test(`a session stays running while ${name}`,()=>familyService(async(host,env)=>{
+  let data;
+  await isolatedBackend('test-only-token',async base=>{
+    assert.equal((await pollState(base)).sessionSummary.running,1);
+    host.children=[child];host.parent='RUN_STATE_IDLE';
+    if(hook) stopEvent(data,false);
+    const start=Date.now();
+    const waiting=await pollUntil(base,()=>Date.now()-start>5000);
+    assert.ok(host.childCalls>0);
+    assert.ok(waiting.every(s=>s.sessions[0].status==='running'&&s.alerts.length===0));
+    assert.equal(waiting.at(-1).sessions[0].activity,'Subagents working...');
+    assert.equal(waiting.at(-1).activity,'Subagents working...');
+    host.children=[['RUN_STATE_IDLE',0]];stopEvent(data,true);
+    const ended=await pollUntil(base,s=>s.sessionSummary.running===0);
+    assert.deepEqual(ended.at(-1).alerts.map(a=>a.kind),['completed']);
+  },{env,seed:dir=>{data=dir;}});
+}));
+test('a background command without active subagents does not keep a session running',()=>familyService(async(host,env)=>{
+  let data;
+  await isolatedBackend('test-only-token',async base=>{
+    assert.equal((await pollState(base)).sessionSummary.running,1);
+    host.children=[['RUN_STATE_IDLE',45]];host.parent='RUN_STATE_IDLE';stopEvent(data,false);
+    const ended=await pollUntil(base,s=>s.sessionSummary.running===0);
+    assert.ok(host.childCalls>0);
+    assert.deepEqual(ended.at(-1).alerts.map(a=>a.kind),['completed']);
+  },{env,seed:dir=>{data=dir;}});
+}));
+test('a fully idle Stop completes without asking for subagents',()=>familyService(async(host,env)=>{
+  let data;
+  await isolatedBackend('test-only-token',async base=>{
+    assert.equal((await pollState(base)).sessionSummary.running,1);
+    stopEvent(data,true);host.parent='RUN_STATE_IDLE';
+    const ended=await pollUntil(base,s=>s.sessionSummary.running===0);
+    assert.deepEqual(ended.at(-1).alerts.map(a=>a.kind),['completed']);
+    assert.equal(host.childCalls,0);
+  },{env,seed:dir=>{data=dir;}});
+}));
 test('opt-ins.json enables a setting and the environment overrides it',async()=>{
   const seed=dir=>writeFileSync(join(dir,'opt-ins.json'),'{"AGY_PET_ENABLE_AGENT_ACTIONS":"1"}');
   for(const [env,expected] of [[{AGY_PET_ENABLE_AGENT_ACTIONS:undefined},true],[{AGY_PET_ENABLE_AGENT_ACTIONS:'0'},false]])
