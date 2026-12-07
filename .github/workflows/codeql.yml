@@ -13,26 +13,31 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - uses: github/codeql-action/init@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           languages: javascript-typescript, python
           queries: security-extended
-      - uses: github/codeql-action/analyze@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           output: sarif-results
-      - name: Print CodeQL finding locations
+      - name: Require zero CodeQL findings in full scan
         if: always()
         shell: bash
         run: |
           python3 - <<'PY'
           import json
           from pathlib import Path
-          for report in sorted(Path("sarif-results").rglob("*.sarif")):
+          reports = sorted(Path("sarif-results").rglob("*.sarif"))
+          if not reports:
+              raise SystemExit("No SARIF reports produced; full security verification failed")
+          count = 0
+          for report in reports:
               for run in json.loads(report.read_text(encoding="utf-8")).get("runs", []):
                   for result in run.get("results", []):
+                      count += 1
                       for location in result.get("locations", [])[:1]:
                           physical = location.get("physicalLocation", {})
                           print("CODEQL_FINDING " + json.dumps({
@@ -41,4 +46,7 @@ jobs:
                               "line": physical.get("region", {}).get("startLine"),
                               "message": result.get("message", {}).get("text", "")
                           }, ensure_ascii=True))
+          print(f"Full CodeQL scan: {count} finding(s)")
+          if count:
+              raise SystemExit(1)
           PY

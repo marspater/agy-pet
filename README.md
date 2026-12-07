@@ -69,7 +69,7 @@ English | **[简体中文](./README.zh-CN.md)**
 
 ## Security-hardened fork (preview)
 
-This community fork is not endorsed by Google. Agent actions, transcript monitoring and session titles are disabled by default; see [SECURITY.md](SECURITY.md) for opt-in settings, limitations, and verification instructions. The hardened branch is a review candidate, not an approved release. Do not install it for sensitive work until CI and manual host tests pass.
+This community fork is not endorsed by Google. Agent actions, transcript monitoring and session titles are disabled by default; see [SECURITY.md](SECURITY.md) for opt-in settings, limitations, and verification instructions. The hardened branch is a review candidate, not an approved release. Host SDK integration also requires explicit opt-in; see the security documentation for compatibility details. Do not install it for sensitive work until CI and manual host tests pass.
 
 ## 🚀 Installation
 

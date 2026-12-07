@@ -1,11 +1,11 @@
 # AGY Pet — Developer & Agent Architecture Guide
 
 ## Overview
-`agy-pet` (AGY Pet, part of the AGY plugin series alongside `agy-superagent`) is a 100% official, zero-host-patch Google Antigravity plugin providing both an **Aux Pane Sidecar Terrarium** and a **macOS Frameless Transparent Floating Overlay (`?overlay=1`)** with 1-PNG instant animated companions, Codex Pets (v1 & v2) compatibility, 4 pixel-art stages, fullscreen app auto-hide, multi-session monitoring, proactive alerts, quick reply, and subagent/swarm companions.
+`agy-pet` (AGY Pet, part of the AGY plugin series alongside `agy-superagent`) is a community, zero-host-patch Google Antigravity plugin providing both an **Aux Pane Sidecar Terrarium** and a **macOS Frameless Transparent Floating Overlay (`?overlay=1`)** with 1-PNG instant animated companions, Codex Pets (v1 & v2) compatibility, 4 pixel-art stages, fullscreen app auto-hide, multi-session monitoring, proactive alerts, quick reply, and subagent/swarm companions.
 
 ## Key Modules
 - `plugin.json`: Official plugin manifest (`name: "agy-pet"`). **Hot-reload tip**: When symlinked into `~/.gemini/config/plugins/agy-pet`, bumping `"version"` in `plugin.json` triggers Antigravity's Language Server to hot-restart `sidecars/pet/main.mjs` (and auto-restart the macOS floating overlay if `overlayAutoStart` is enabled).
-- `hooks.json` & `hooks/record-event.mjs`: Read-only lifecycle hooks (`SessionStart`, `PreInvocation`, `PostToolUse`, `Stop`; never hook `PreToolUse`). Uses cross-cwd `PLUGIN_ROOT` lookup (with fallback for both `agy-pet` and legacy `antigravity-pet` plugin dirs) and writes atomically to `PLUGIN_DATA/hook_state.json` in `<15ms`.
+- `hooks.json` & `hooks/record-event.mjs`: Read-only lifecycle hooks (`SessionStart`, `PreInvocation`, `PostToolUse`, `Stop`; never hook `PreToolUse`). Uses cross-cwd `PLUGIN_ROOT` lookup (with fallback only for the current `agy-pet` plugin dir) and writes atomically to `PLUGIN_DATA/hook_state.json` in `<15ms`.
 - `sidecars/pet/main.mjs`: Zero-dependency Node ESM HTTP server (`127.0.0.1`).
   - Automatically migrates legacy `~/.gemini/antigravity/sidecar_data/antigravity-pet/pet/data` into `agy-pet/pet/data` losslessly on startup (`migrateLegacyDataIfNeeded`).
   - Discovers spritesheet & `single_image` pets from `~/.codex/pets/*`, `<DATA_DIR>/pets/*`, `~/.gemini/config/pets/*`, plus 4 procedural pixel pets; serves `POST /api/pets/upload` (1-PNG ≤4 MB) and `POST /api/pets/delete`.
@@ -24,4 +24,4 @@
 - Recompile Swift overlay on macOS edits:
   `swiftc -O native/macos/PetOverlay.swift -o native/macos/agy-pet-overlay -framework AppKit -framework WebKit -framework CoreGraphics -framework Carbon`
 - Keep `native/macos/agy-pet-overlay` binary gitignored; never commit personal local paths, private tokens, or third-party copyrighted spritesheets.
-- Public repository belongs to GitHub account `RZRZ-Q` (`git@github-public:RZRZ-Q/agy-pet.git`, author `RZRZ-Q <206667890+RZRZ-Q@users.noreply.github.com>`).
+- This security-hardened fork belongs to `marspater/agy-pet`; original project attribution remains RZRZ-Q.
