@@ -565,7 +565,7 @@ let lsNextRequestAt = 0;
 const LS_TIMEOUT_MS = 20000;
 const LS_STALE_MS = 45000; // longer than one slow request plus the pause after it
 let alertsSeeded = false;
-const prevSessionSnapshot = new Map(); // convId -> { running, waiting, subIds: Set, repliedAt }
+const prevSessionSnapshot = new Map(); // convId -> { running, waiting, subIds: Set, repliedAt, endedAt }
 const recentAlerts = []; // [{ id, ts, kind, conversationId, parentConversationId?, title, text }]
 let alertSeq = 1;
 
@@ -574,11 +574,13 @@ function pushAlert(alert) {
   if (recentAlerts.length > 12) recentAlerts.length = 12;
 }
 
-let lsStatus = '';
-function logLsStatus(status) { // only changes, never response contents or credentials
-  if (status !== lsStatus) console.log(`[agy-pet] session list: ${status}`);
-  lsStatus = status;
+const lsStatus = new Map();
+function logLsStatus(status, what = 'session list') { // only changes, never response contents or credentials
+  if (status !== lsStatus.get(what)) console.log(`[agy-pet] ${what}: ${status}`);
+  lsStatus.set(what, status);
 }
+const logLsError = (err, what) => logLsStatus(err instanceof SyntaxError ? 'invalid response' : err.message, what);
+const isActiveRunState = (runState) => runState === 'RUN_STATE_RUNNING' || runState === 'RUN_STATE_CANCELLING';
 
 // Listing can take seconds with a long history, so pollers share one request and
 // get the previous list meanwhile. Only the first load waits, and only briefly.
@@ -596,43 +598,49 @@ async function fetchLsConversations() {
   return Promise.race([lsInFlight, new Promise((done) => setTimeout(done, 900, lsConvCache.list))]);
 }
 
-async function requestLsConversations() {
+/** One ListConversations call. Resolves to null without a usable service, rejects when the call fails. */
+async function listConversations(query) {
   const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
   const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
   const serviceURL = localServiceURL(lsAddr);
   if (!serviceURL || !csrf) {
     if (lsAddr) logLsStatus(serviceURL ? 'no service credential' : 'service address is not loopback');
-    return [];
+    return null;
   }
+  const payload = JSON.stringify(query);
+  const data = await new Promise((resolveData, rejectData) => {
+    const req = httpRequest(serviceURL, { method: 'POST', agent: false, headers: {
+      'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload),
+      'Connect-Protocol-Version': '1', 'x-antigravity-csrf-token': csrf,
+    } }, res => {
+      if (res.statusCode !== 200) { res.destroy(); rejectData(new Error(`Local service answered ${res.statusCode}`)); return; }
+      let total = 0;
+      const chunks = [];
+      res.on('data', chunk => {
+        total += chunk.length;
+        if (total > 1024 * 1024) { req.destroy(new Error('Local response too large')); return; }
+        chunks.push(chunk);
+      });
+      res.on('error', rejectData);
+      res.on('end', () => {
+        try { resolveData(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+        catch (err) { rejectData(err); }
+      });
+    });
+    const timer = setTimeout(() => req.destroy(new Error('Local service timeout')), LS_TIMEOUT_MS);
+    req.on('close', () => clearTimeout(timer));
+    req.on('error', rejectData);
+    req.end(payload);
+  });
+  return (Array.isArray(data?.conversations) ? data.conversations : []).filter(c => typeof c?.id === 'string' && ID_RE.test(c.id));
+}
 
+async function requestLsConversations() {
   const observedAt = Date.now();
   try {
-    const payload = JSON.stringify({ pageSize: 12, includeArchived: false });
-    const data = await new Promise((resolveData, rejectData) => {
-      const req = httpRequest(serviceURL, { method: 'POST', agent: false, headers: {
-        'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload),
-        'Connect-Protocol-Version': '1', 'x-antigravity-csrf-token': csrf,
-      } }, res => {
-        if (res.statusCode !== 200) { res.destroy(); rejectData(new Error(`Local service answered ${res.statusCode}`)); return; }
-        let total = 0;
-        const chunks = [];
-        res.on('data', chunk => {
-          total += chunk.length;
-          if (total > 1024 * 1024) { req.destroy(new Error('Local response too large')); return; }
-          chunks.push(chunk);
-        });
-        res.on('error', rejectData);
-        res.on('end', () => {
-          try { resolveData(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
-          catch (err) { rejectData(err); }
-        });
-      });
-      const timer = setTimeout(() => req.destroy(new Error('Local service timeout')), LS_TIMEOUT_MS);
-      req.on('close', () => clearTimeout(timer));
-      req.on('error', rejectData);
-      req.end(payload);
-    });
-    const convs = (Array.isArray(data?.conversations) ? data.conversations : []).filter(c => typeof c?.id === 'string' && ID_RE.test(c.id)).slice(0, 12).map(c => ({
+    const found = await listConversations({ pageSize: 12, includeArchived: false });
+    if (!found) return [];
+    const convs = found.slice(0, 12).map(c => ({
       id: c.id,
       annotations: { title: SHOW_SESSION_TITLES ? String(c.annotations?.title || c.state?.summary || '').slice(0, 160) : '' },
       metadata: { projectId: ENABLE_AGENT_ACTIONS ? String(c.metadata?.projectId || '') : '' },
@@ -642,8 +650,41 @@ async function requestLsConversations() {
     logLsStatus('ok');
     return convs;
   } catch (err) {
-    logLsStatus(err instanceof SyntaxError ? 'invalid response' : err.message);
+    logLsError(err);
     return lsConvCache.list;
+  }
+}
+
+// The session list leaves out conversations that agents started, so a session that ended its
+// turn to wait for subagents looks finished there. Ask for its children, one session at a time.
+// A subagent waiting for its own long command is idle too, so after a Stop hook that was not fully idle,
+// a recently active subagent counts as working. Without one, it is just a dev server or the like.
+// shortcut: guesses by time, use a per-conversation "fully idle" state if ConversationService gets one.
+const childChecks = new Map(); // parentId -> { observedAt, receivedAt, running, lastActiveAt }
+const CHILD_ACTIVE_MS = 30 * 60000;
+const CHILD_RECHECK_MS = 30000;
+const CHILD_STALE_MS = 180000; // without an answer for this long, the session counts as finished
+let childCheckBusy = false;
+let childNextRequestAt = 0;
+async function checkChildren(parentId) {
+  if (childCheckBusy || Date.now() < childNextRequestAt) return;
+  childCheckBusy = true;
+  const observedAt = Date.now();
+  try {
+    const found = await listConversations({ pageSize: 100, parentConversationId: parentId, includeArchived: true });
+    const children = (found || []).filter(c => c.metadata?.parentConversationId === parentId);
+    childChecks.set(parentId, {
+      observedAt,
+      receivedAt: Date.now(),
+      running: children.some(c => isActiveRunState(c.state?.runState)),
+      lastActiveAt: Math.max(0, ...children.map(c => Date.parse(c.state?.updateTime) || 0)),
+    });
+    logLsStatus('ok', 'subagent check');
+  } catch (err) {
+    logLsError(err, 'subagent check');
+  } finally {
+    childCheckBusy = false;
+    childNextRequestAt = Date.now() + Math.max(3000, Date.now() - observedAt);
   }
 }
 
@@ -692,6 +733,8 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
   let waitingCount = 0;
   let subagentsRunningCount = 0;
 
+  const childChecksDue = [];
+
   const tracked = rawItems.slice(0, 12);
   for (const item of tracked) {
     const tr = parseTranscriptState(item.id);
@@ -702,8 +745,34 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
     const hookRunning = Boolean(hk && hkAge < 15000 && hk.lastEvent !== 'Stop');
     // A row from before a Stop hook is outdated if no newer one arrived within 10 s.
     const stoppedSince = hk?.lastEvent === 'Stop' && hk.updatedAt > observedAt && hkAge > 10000;
-    const lsRunning = lsFresh && !stoppedSince && (item.runState === 'RUN_STATE_RUNNING' || item.runState === 'RUN_STATE_CANCELLING');
-    const running = lsRunning || hookRunning;
+    const lsRunning = lsFresh && !stoppedSince && isActiveRunState(item.runState);
+    const turnRunning = lsRunning || hookRunning;
+
+    const prev = prevSessionSnapshot.get(item.id);
+    // A turn ends only on evidence newer than the last reply: a current service row or a Stop hook.
+    // Hook silence alone can just be a slow tool.
+    const repliedAt = prev?.repliedAt || 0;
+    const stopHook = hk?.lastEvent === 'Stop' ? hk : null;
+    const settled = (item.fromService && lsFresh && observedAt > repliedAt) || stopHook?.updatedAt > repliedAt;
+
+    // The turn is over, but its subagents may not be. A lost Stop hook says nothing, so check then too.
+    const endedAt = turnRunning || !settled ? 0 : Math.max(prev?.endedAt || now, stopHook?.updatedAt || 0);
+    const mayHaveChildren = stopHook ? stopHook.fullyIdle === false && stopHook.mood !== 'failed' : true;
+    let handedOff = false;
+    if (endedAt && mayHaveChildren && item.fromService) {
+      const last = childChecks.get(item.id);
+      const check = last?.observedAt >= endedAt ? last : null;
+      const stale = now - (check?.receivedAt || endedAt) > CHILD_STALE_MS;
+      const busy = Boolean(check && (check.running || (stopHook && now - check.lastActiveAt < CHILD_ACTIVE_MS)));
+      // A finishing subagent wakes its parent, so "none busy" needs a newer list that still shows the parent idle.
+      const finished = check && !busy && observedAt > check.receivedAt;
+      handedOff = !stale && (busy || Boolean(prev?.running && !finished));
+      const recent = prev?.running || stopHook || now - item.updateTimeMs < 3600000;
+      if (recent && (!check || (busy && now - check.receivedAt > CHILD_RECHECK_MS))) {
+        childChecksDue.push({ id: item.id, observedAt: last?.observedAt || 0 });
+      }
+    }
+    const running = turnRunning || handedOff;
     const waiting = Boolean(tr?.waitingForUser && (running || trAge < 180000));
 
     let mood = 'idle';
@@ -715,9 +784,9 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
       mood = tr.mood || 'idle';
       activity = tr.activity || '';
     }
-    if (running && (mood === 'idle' || mood === 'jumping')) {
+    if (handedOff || (running && (mood === 'idle' || mood === 'jumping'))) {
       mood = 'working';
-      activity = activity || 'Working...';
+      activity = handedOff ? 'Subagents working...' : 'Working...';
     }
 
     const updatedAt = Math.max(item.updateTimeMs || 0, hk?.updatedAt || 0, tr?.updatedAt || 0);
@@ -767,13 +836,7 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
     }
 
     // Detect live Codex-style transitions!
-    const prev = prevSessionSnapshot.get(item.id);
     const curSubIds = new Set(subList.map((s) => s.conversationId));
-    // A turn ends only on evidence newer than the last reply: a current service row or a Stop hook.
-    // Hook silence alone can just be a slow tool.
-    const repliedAt = prev?.repliedAt || 0;
-    const settled = (item.fromService && lsFresh && observedAt > repliedAt) ||
-      (hk?.lastEvent === 'Stop' && hk.updatedAt > repliedAt);
     if (alertsSeeded && prev) {
       if (prev.running && !running && settled) {
         if (hasError) {
@@ -807,7 +870,7 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
         }
       }
     }
-    prevSessionSnapshot.set(item.id, { running: running || Boolean(prev?.running && !settled), waiting, subIds: curSubIds, repliedAt });
+    prevSessionSnapshot.set(item.id, { running: running || Boolean(prev?.running && !settled), waiting, subIds: curSubIds, repliedAt, endedAt });
 
     sessions.push({
       id: item.id,
@@ -828,6 +891,8 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
   }
 
   alertsSeeded = true;
+  childChecksDue.sort((a, b) => a.observedAt - b.observedAt);
+  if (childChecksDue.length) checkChildren(childChecksDue[0].id);
 
   // Sort: running/waiting first, then most recently updated
   sessions.sort((a, b) => {
@@ -1014,7 +1079,7 @@ async function buildLiveSnapshot(convId) {
   }
   if (focusedSession?.running && (mood === 'idle' || mood === 'jumping')) {
     mood = 'working';
-    activity = activity || 'Working...';
+    activity = focusedSession.activity || 'Working...';
   }
 
   // Expire celebratory/waving/failed states gracefully back to idle after a short beat

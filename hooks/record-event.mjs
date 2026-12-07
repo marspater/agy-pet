@@ -62,7 +62,9 @@ function processPayload(raw) {
       }
     }
 
-    writeHookRecord(getDataDir(), convId, { mood, activity, lastEvent: eventName, updatedAt: Date.now() });
+    // Protojson may omit a false value, so only an explicit true means nothing is left in the background.
+    const background = eventName === 'Stop' ? { fullyIdle: ev.fullyIdle === true } : {};
+    writeHookRecord(getDataDir(), convId, { mood, activity, lastEvent: eventName, updatedAt: Date.now(), ...background });
   } catch {
     // Never fail or block the agent loop
   }
