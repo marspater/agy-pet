@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Smoke test suite for AGY Pet:
- * 1. Hook recorder stdin/stdout contract (fast <100ms, always returns `{}`, updates hook_state.json)
+ * 1. Hook recorder stdin/stdout contract (fast <100ms, always returns `{}`, adds a hook_events record)
  * 2. Live sidecar HTTP startup, auth enforcement, pet discovery (built-in + Codex ~/.codex/pets if present)
  * 3. Care interactions (pet, feed, select-pet, set-scene, set-scale, toggle-subagents) & XP persistence
  * 4. 1-PNG custom pet upload, image serving, and safe deletion E2E contract
@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
+import { readHookRecords } from '../sidecars/pet/hook-records.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, '..');
@@ -63,9 +64,7 @@ try {
   assert.equal(hookRes.status, 0);
   assert.equal(hookRes.stdout.trim(), '{}');
   assert.ok(Date.now() - hookStart < 1500, 'Hook must run fast');
-  const hookState = JSON.parse(readFileSync(join(tmpData, 'hook_state.json'), 'utf8'));
-  assert.equal(hookState.conversations[testConvId].mood, 'working');
-  assert.equal(hookState.conversations[testConvId].toolCount, 1);
+  assert.equal(readHookRecords(tmpData).get(testConvId).mood, 'working');
   console.log('[PASS] Lifecycle hook recorder tests');
 
   // 2. Live Sidecar HTTP + Auth + Codex Pet discovery + Interactions

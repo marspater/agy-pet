@@ -76,7 +76,7 @@ def fit_to_cell(sprite: Image.Image, dy: int = 0, dx: int = 0, scale: float = 1.
     nh = max(1, int(cropped.height * ratio))
     resized = cropped.resize((nw, nh), Image.Resampling.LANCZOS)
     px_x = (CELL_W - nw) // 2 + dx
-    px_y = CELL_H - nh - 12 + dy
+    px_y = max(0, CELL_H - nh - 12 + dy)
     cell.alpha_composite(resized, (px_x, px_y))
     return cell
 

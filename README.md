@@ -104,7 +104,7 @@ ln -sfn "$(pwd)/agy-pet" ~/.gemini/config/plugins/agy-pet
 agy-pet/
 ├── plugin.json                     # Antigravity plugin manifest
 ├── hooks.json                      # Read-only lifecycle hooks (SessionStart, PreInvocation, PostToolUse, Stop)
-├── hooks/record-event.mjs          # <15ms zero-dep hook state recorder -> PLUGIN_DATA/hook_state.json
+├── hooks/record-event.mjs          # <15ms zero-dep hook state recorder -> PLUGIN_DATA/hook_events/
 ├── sidecars/pet/
 │   ├── sidecar.json                # Official Aux Pane Web UI sidecar config
 │   ├── main.mjs                    # Loopback server: 1-PNG upload/delete, Codex scan, alerts, SSE bridge, migration

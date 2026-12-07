@@ -39,6 +39,8 @@ export function imageSignature(buf, ext) {
 }
 
 export function localServiceURL(address) {
+  // The host passes "localhost:port". Pin it to the loopback IP so no name lookup decides where credentials go.
+  if (typeof address === 'string') address = address.replace(/^localhost:/, '127.0.0.1:');
   if (typeof address !== 'string' || !/^(?:127\.0\.0\.1|\[::1\]):[0-9]{1,5}$/.test(address)) return null;
   try {
     const url = new URL('http://' + address);
@@ -103,6 +105,7 @@ export function sanitizeProfile(raw) {
     showSubagents: p.showSubagents !== false,
     overlayBackdrop: p.overlayBackdrop === true,
     overlayAutoStart: p.overlayAutoStart === true,
+    overlayLang: p.overlayLang === 'en' || p.overlayLang === 'zh' ? p.overlayLang : '',
     petScale: clamp(p.petScale,1,0.6,1.65),
     seenStepCount: [...steps],
   };

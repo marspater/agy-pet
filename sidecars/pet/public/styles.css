@@ -34,6 +34,10 @@
   --st-idle: #71717a;
 
   /* Native macOS / Codex Floating Glass Material (Dark) */
+  --seg-active: rgba(255, 255, 255, 0.13);
+  --glass-solid: #1b1b20;
+  --glass-solid-2: #25252b;
+  --glass-solid-3: #2e2e35;
   --glass-bg: rgba(24, 24, 28, 0.88);
   --glass-bg-strong: rgba(26, 26, 30, 0.94);
   --glass-bg-back: rgba(24, 24, 28, 0.82);
@@ -79,6 +83,10 @@
   --st-idle: #a1a1aa;
 
   /* Native macOS / Codex Floating Glass Material (Light — airy frosted white) */
+  --seg-active: #ffffff;
+  --glass-solid: #ffffff;
+  --glass-solid-2: #f3f3f5;
+  --glass-solid-3: #e8e8eb;
   --glass-bg: rgba(255, 255, 255, 0.94);
   --glass-bg-strong: rgba(255, 255, 255, 0.97);
   --glass-bg-back: rgba(255, 255, 255, 0.90);
@@ -336,6 +344,12 @@ html.overlay-mode .terrarium {
   -webkit-user-select: none;
 }
 
+/* backdrop-filter cannot blur other apps behind the panel, so keep text surfaces opaque. */
+html.overlay-mode body {
+  --glass-bg: var(--glass-solid);
+  --glass-bg-strong: var(--glass-solid);
+}
+
 html.overlay-mode .app {
   justify-content: flex-end;
   align-items: center;
@@ -349,12 +363,27 @@ html.overlay-mode .stage-wrap {
   transition: transform 260ms var(--ease-spring), opacity 180ms ease;
 }
 
-.overlay-only-btn {
-  display: none;
+/* The native panel stays on screen; the pet and its dock slide inside it to reach the edges. */
+html.overlay-mode .stage-wrap,
+html.overlay-mode .mini-capsule,
+html.overlay-mode .overlay-dock {
+  translate: var(--pet-shift, 0px) 0;
 }
 
-html.overlay-mode .overlay-only-btn {
-  display: inline-flex;
+html.overlay-mode.pet-sliding .stage-wrap,
+html.overlay-mode.pet-sliding .mini-capsule,
+html.overlay-mode.pet-sliding .overlay-dock {
+  transition: translate 240ms ease-out;
+}
+
+/* Near the top of the screen, banners open below the dock. */
+html.overlay-mode.banners-below .app {
+  justify-content: flex-start;
+  padding-top: 0;
+}
+
+html:not(.overlay-mode) .overlay-only-btn {
+  display: none;
 }
 
 /* Wave 2: Mini Mode Floating Dynamic Capsule */
@@ -491,6 +520,11 @@ html.overlay-mode.edge-peeking .edge-peek-tab.idle-dot {
   opacity: 0;
 }
 
+html.overlay-mode.banners-below.edge-peeking .edge-peek-tab {
+  top: calc(166px * var(--pet-scale, 1));
+  bottom: auto;
+}
+
 html.overlay-mode.edge-peeking[data-edge-peek="right"] .edge-peek-tab {
   left: calc(var(--peek-strip, 84px) - 22px);
 }
@@ -574,13 +608,30 @@ html.overlay-mode .banner-stack {
   padding: 0 14px;
   flex: 0 1 auto;
   min-height: 0;
-  margin-bottom: -4px;
+  /* Overlap the empty part of the stage so banners sit right above the pet's head. */
+  margin-bottom: calc(10px - var(--pet-headroom, 0px));
 }
 
 html.overlay-mode .banner-stack.expanded {
   flex: 1;
   justify-content: flex-end;
-  margin-bottom: 0;
+  margin-bottom: calc(-2px - var(--pet-headroom, 0px)); /* the list already ends in 14px of padding */
+}
+
+/* Keep short lists next to the pet instead of stretching to max-height. */
+html.overlay-mode .banner-stack.expanded .banner-list {
+  flex: 0 1 auto;
+  max-height: 350px;
+  scrollbar-width: none; /* the bottom fade already hints at more */
+}
+
+html.overlay-mode.banners-below .banner-stack {
+  order: 1;
+  margin: 8px 0 0;
+}
+
+html.overlay-mode.banners-below .banner-stack.expanded {
+  justify-content: flex-start;
 }
 
 /* Whisper-quiet floating control strip (visible ONLY when expanded) */
@@ -667,8 +718,8 @@ html.overlay-mode .banner-stack.expanded {
   max-height: 292px;
   overflow-y: auto;
   gap: 8px;
-  margin: 0 -10px;
-  padding: 4px 10px 14px;
+  margin: 0 -12px;
+  padding: 4px 12px 14px;
   pointer-events: auto;
   -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 12px), transparent 100%);
   mask-image: linear-gradient(to bottom, #000 calc(100% - 12px), transparent 100%);
@@ -697,6 +748,12 @@ html:not(.overlay-mode) .banner-stack.expanded .banner-list {
     background-color 150ms ease,
     border-color 150ms ease,
     box-shadow 180ms ease;
+}
+
+.banner-stack.expanded .banner-card,
+.banner-stack.expanded .banner-empty {
+  /* Small enough that the scrolling list does not clip it into a visible box. */
+  box-shadow: inset 0 0.5px 0 var(--glass-rim), 0 2px 8px rgba(0, 0, 0, 0.18);
 }
 
 .banner-stack.expanded .banner-card {
@@ -735,7 +792,7 @@ html:not(.overlay-mode) .banner-stack.expanded .banner-list {
   height: 54px;
   overflow: hidden;
   pointer-events: none;
-  background: var(--glass-bg-back);
+  background: var(--glass-solid-2);
   box-shadow: inset 0 0.5px 0 var(--glass-rim), 0 3px 12px rgba(0, 0, 0, 0.08);
 }
 
@@ -744,7 +801,6 @@ html:not(.overlay-mode) .banner-stack.expanded .banner-list {
   top: 0;
   transform: scale(0.945);
   transform-origin: top center;
-  opacity: 0.82;
 }
 
 .banner-stack:not(.expanded) .banner-list.has-depth-3 .banner-card[data-depth="1"] {
@@ -756,7 +812,7 @@ html:not(.overlay-mode) .banner-stack.expanded .banner-list {
   top: 0;
   transform: scale(0.89);
   transform-origin: top center;
-  opacity: 0.52;
+  background: var(--glass-solid-3);
 }
 
 .banner-stack:not(.expanded) .banner-card[data-depth="1"] > *,
@@ -767,12 +823,10 @@ html:not(.overlay-mode) .banner-stack.expanded .banner-list {
 /* Subtle spring lift when hovering a stacked deck */
 .banner-stack:not(.expanded) .banner-list:hover .banner-card[data-depth="1"] {
   transform: translateY(-2px) scale(0.955);
-  opacity: 0.90;
 }
 
 .banner-stack:not(.expanded) .banner-list:hover .banner-card[data-depth="2"] {
   transform: translateY(-3px) scale(0.905);
-  opacity: 0.64;
 }
 
 /* Card content hierarchy (matches Codex 2-line clean banner!) */
@@ -1223,6 +1277,13 @@ html.overlay-mode .overlay-dock {
   color: var(--glass-fg);
   cursor: pointer;
   transition: background-color 140ms ease, transform 110ms ease, color 140ms ease;
+}
+
+.dock-btn:disabled,
+.stack-bar-btn:disabled,
+.mini-act-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
 }
 
 .dock-btn:hover {
@@ -1724,10 +1785,17 @@ html.overlay-mode .overlay-dock {
 
 .pet-card-desc {
   font-size: 10.5px;
+  line-height: 1.35;
   color: var(--muted-fg);
-  white-space: nowrap;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
   overflow: hidden;
-  text-overflow: ellipsis;
+  text-align: left;
+}
+
+.src-badge.builtin {
+  display: none;
 }
 
 .src-badge {
@@ -1779,7 +1847,7 @@ html.overlay-mode .overlay-dock {
 }
 
 .seg-btn.active {
-  background: var(--surface);
+  background: var(--seg-active);
   color: var(--fg);
   font-weight: 600;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22), inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
@@ -1882,7 +1950,7 @@ html.overlay-mode .overlay-dock {
 }
 
 .scale-preset-btn.active {
-  background: var(--surface);
+  background: var(--seg-active);
   color: var(--fg);
   font-weight: 600;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22), inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
@@ -1915,6 +1983,17 @@ html.overlay-mode .overlay-dock {
 .toggle-label {
   font-size: 12px;
   color: var(--fg);
+}
+
+.toggle-row:has(input:disabled) {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.toggle-row input:focus-visible + .mac-switch-track,
+button:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 1px;
 }
 
 .mac-switch {

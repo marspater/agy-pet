@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
+import { writeHookRecord } from '../sidecars/pet/hook-records.mjs';
 
 const backend = fileURLToPath(new URL('../sidecars/pet/main.mjs', import.meta.url));
 async function isolatedBackend(token, fn, options = {}) {
@@ -63,9 +64,7 @@ function seed(dir) {
     type:'PLANNER_RESPONSE',input_tokens:1000,cache_read_tokens:2000,output_tokens:100,
     response:secret,tool_calls:[{name:'run_command',args:{toolSummary:secret}}]
   })+'\n');
-  writeFileSync(join(dir,'hook_state.json'),JSON.stringify({conversations:{[cid]:{
-    mood:'working',activity:secret,lastEvent:'PostToolUse',updatedAt:Date.now()
-  }}}));
+  writeHookRecord(dir,cid,{mood:'working',activity:secret,lastEvent:'PostToolUse',updatedAt:Date.now()});
 }
 test('privacy defaults disable transcript metrics and all agent endpoints', async()=>{
   await isolatedBackend('test-only-token', async base=>{
@@ -173,4 +172,69 @@ test('opt-in agent requests reject unsafe inputs before any executable is resolv
       ['/_sidecar/get-conversation-metadata',{conversationId:'--help'}]
     ]) assert.equal((await fetch(base+route,{method:'POST',headers,body:JSON.stringify(body)})).status,400);
   },{env:{AGY_PET_ENABLE_AGENT_ACTIONS:'1'}});
+});
+
+test('sessions load when the host gives its address as localhost',async()=>{
+  const service=createServer((req,res)=>res.end(JSON.stringify({conversations:[{id:cid,state:{runState:'RUN_STATE_RUNNING'}}]})));
+  service.listen(0,'127.0.0.1');await once(service,'listening');
+  try{
+    await isolatedBackend('test-only-token',async base=>{
+      const state=await (await fetch(base+'/api/state',{headers:{'X-Sidecar-Token':'test-only-token'}})).json();
+      assert.equal(state.sessionSummary.total,1);assert.equal(state.sessionSummary.running,1);
+    },{env:{ANTIGRAVITY_LS_ADDRESS:'localhost:'+service.address().port,ANTIGRAVITY_CSRF_TOKEN:'fixture-csrf'}});
+  }finally{await new Promise(r=>service.close(r));}
+});
+const pause=ms=>new Promise(r=>setTimeout(r,ms));
+const pollState=async base=>(await fetch(base+'/api/state',{headers:{'X-Sidecar-Token':'test-only-token'}})).json();
+const hookEvent=(dir,lastEvent,age=0)=>writeHookRecord(dir,cid,{mood:'working',lastEvent,updatedAt:Date.now()-age});
+test('hook silence is not reported as a completed task; Stop is',async()=>{
+  let data;
+  await isolatedBackend('test-only-token',async base=>{
+    assert.equal((await pollState(base)).sessionSummary.running,1);
+    await pause(2200);
+    const quiet=await pollState(base);
+    assert.equal(quiet.sessionSummary.running,0);assert.equal(quiet.alerts.length,0);
+    hookEvent(data,'Stop');
+    assert.deepEqual((await pollState(base)).alerts.map(a=>a.kind),['completed']);
+  },{seed:dir=>{data=dir;hookEvent(dir,'PostToolUse',13000);}});
+});
+/** Answers the first session-list request with runState, then goes silent. */
+async function oneShotService(runState,fn) {
+  let calls=0;
+  const service=createServer((req,res)=>{ if(calls++===0) res.end(JSON.stringify({conversations:[{id:cid,state:{runState}}]})); });
+  service.listen(0,'127.0.0.1');await once(service,'listening');
+  try{ await fn({ANTIGRAVITY_LS_ADDRESS:'127.0.0.1:'+service.address().port,ANTIGRAVITY_CSRF_TOKEN:'fixture-csrf'}); }
+  finally{ service.closeAllConnections(); await new Promise(r=>service.close(r)); }
+}
+test('a list fetched before a reply cannot complete the new turn',{skip:process.platform==='win32'},()=>oneShotService('RUN_STATE_IDLE',async serviceEnv=>{
+  const env={...serviceEnv,AGY_PET_ENABLE_AGENT_ACTIONS:'1',ANTIGRAVITY_AGENTAPI_EXE:'/usr/bin/true'};
+  let data;
+  await isolatedBackend('test-only-token',async base=>{
+    await pollState(base);
+    const reply=await fetch(base+'/api/sessions/reply',{method:'POST',headers:{'X-Sidecar-Token':'test-only-token','Content-Type':'application/json'},body:JSON.stringify({conversationId:cid,message:'go on'})});
+    assert.equal(reply.status,200);
+    assert.equal((await pollState(base)).alerts.length,0);
+    await pause(5);hookEvent(data,'Stop');
+    assert.deepEqual((await pollState(base)).alerts.map(a=>a.kind),['completed']);
+  },{env,seed:dir=>{data=dir;}});
+}));
+test('a Stop hook ends a turn when the service went silent while running',()=>oneShotService('RUN_STATE_RUNNING',async env=>{
+  let data;
+  await isolatedBackend('test-only-token',async base=>{
+    assert.equal((await pollState(base)).sessionSummary.running,1);
+    hookEvent(data,'Stop');
+    await pause(10500);
+    const state=await pollState(base);
+    assert.equal(state.sessionSummary.running,0);
+    assert.deepEqual(state.alerts.map(a=>a.kind),['completed']);
+  },{env,seed:dir=>{data=dir;}});
+}));
+test('opt-ins.json enables a setting and the environment overrides it',async()=>{
+  const seed=dir=>writeFileSync(join(dir,'opt-ins.json'),'{"AGY_PET_ENABLE_AGENT_ACTIONS":"1"}');
+  for(const [env,expected] of [[{AGY_PET_ENABLE_AGENT_ACTIONS:undefined},true],[{AGY_PET_ENABLE_AGENT_ACTIONS:'0'},false]])
+    await isolatedBackend('test-only-token',async base=>{
+      const state=await (await fetch(base+'/api/state',{headers:{'X-Sidecar-Token':'test-only-token'}})).json();
+      assert.equal(state.capabilities.agentActions,expected);
+      assert.equal(state.capabilities.transcriptMetrics,false);
+    },{seed,env});
 });
