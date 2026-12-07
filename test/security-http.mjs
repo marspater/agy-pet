@@ -238,3 +238,16 @@ test('opt-ins.json enables a setting and the environment overrides it',async()=>
       assert.equal(state.capabilities.transcriptMetrics,false);
     },{seed,env});
 });
+test('a slow service is not asked again until it has answered and rested',async()=>{
+  let calls=0;
+  const service=createServer((req,res)=>{calls++;setTimeout(()=>res.end(JSON.stringify({conversations:[{id:cid,state:{runState:'RUN_STATE_RUNNING'}}]})),5000);});
+  service.listen(0,'127.0.0.1');await once(service,'listening');
+  try{
+    await isolatedBackend('test-only-token',async base=>{
+      const end=Date.now()+8000;
+      let state;
+      while(Date.now()<end){state=await pollState(base);await pause(300);}
+      assert.equal(calls,1);assert.equal(state.sessionSummary.running,1);
+    },{env:{ANTIGRAVITY_LS_ADDRESS:'127.0.0.1:'+service.address().port,ANTIGRAVITY_CSRF_TOKEN:'fixture-csrf'}});
+  }finally{service.closeAllConnections();await new Promise(r=>service.close(r));}
+});

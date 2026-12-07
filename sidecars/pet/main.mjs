@@ -559,9 +559,11 @@ function readAllHookStates() {
 // ---------------------------------------------------------------------------
 // Official ConversationService Multi-Session Tracker + Codex-Style Alerts
 // ---------------------------------------------------------------------------
-// ts throttles requests; observedAt is when the request behind this list was sent.
-let lsConvCache = { ts: 0, observedAt: 0, list: [] };
-const LS_STALE_MS = 10000;
+// observedAt is when the request behind this list was sent, receivedAt when it was answered.
+let lsConvCache = { observedAt: 0, receivedAt: 0, list: [] };
+let lsNextRequestAt = 0;
+const LS_TIMEOUT_MS = 20000;
+const LS_STALE_MS = 45000; // longer than one slow request plus the pause after it
 let alertsSeeded = false;
 const prevSessionSnapshot = new Map(); // convId -> { running, waiting, subIds: Set, repliedAt }
 const recentAlerts = []; // [{ id, ts, kind, conversationId, parentConversationId?, title, text }]
@@ -582,9 +584,15 @@ function logLsStatus(status) { // only changes, never response contents or crede
 // get the previous list meanwhile. Only the first load waits, and only briefly.
 let lsInFlight = null;
 async function fetchLsConversations() {
-  if (Date.now() - lsConvCache.ts < 1200 && lsConvCache.list.length > 0) return lsConvCache.list;
-  lsInFlight ||= requestLsConversations().finally(() => { lsInFlight = null; });
-  if (lsConvCache.list.length > 0) return lsConvCache.list;
+  if (!lsInFlight && Date.now() >= lsNextRequestAt) {
+    const startedAt = Date.now();
+    lsInFlight = requestLsConversations().finally(() => {
+      lsInFlight = null;
+      // Rest at least as long as the request took, so a busy service is never kept busy by us.
+      lsNextRequestAt = Date.now() + Math.max(1200, Date.now() - startedAt);
+    });
+  }
+  if (!lsInFlight || lsConvCache.list.length > 0) return lsConvCache.list;
   return Promise.race([lsInFlight, new Promise((done) => setTimeout(done, 900, lsConvCache.list))]);
 }
 
@@ -619,7 +627,7 @@ async function requestLsConversations() {
           catch (err) { rejectData(err); }
         });
       });
-      const timer = setTimeout(() => req.destroy(new Error('Local service timeout')), 4000);
+      const timer = setTimeout(() => req.destroy(new Error('Local service timeout')), LS_TIMEOUT_MS);
       req.on('close', () => clearTimeout(timer));
       req.on('error', rejectData);
       req.end(payload);
@@ -630,7 +638,7 @@ async function requestLsConversations() {
       metadata: { projectId: ENABLE_AGENT_ACTIONS ? String(c.metadata?.projectId || '') : '' },
       state: { runState: c.state?.runState, updateTime: c.state?.updateTime },
     }));
-    lsConvCache = { ts: Date.now(), observedAt, list: convs };
+    lsConvCache = { observedAt, receivedAt: Date.now(), list: convs };
     logLsStatus('ok');
     return convs;
   } catch (err) {
@@ -643,9 +651,9 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
   const now = Date.now();
   const hookMap = readAllHookStates();
   const lsList = await fetchLsConversations();
-  const { observedAt } = lsConvCache;
+  const { observedAt, receivedAt } = lsConvCache;
   // If the service stops answering, its last rows are only good for titles; hooks take over the status.
-  const lsFresh = now - observedAt < LS_STALE_MS;
+  const lsFresh = now - receivedAt < LS_STALE_MS;
 
   const rawItems = [];
   const seenIds = new Set();
@@ -692,7 +700,9 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
     const trAge = tr ? now - (tr.updatedAt || 0) : Infinity;
 
     const hookRunning = Boolean(hk && hkAge < 15000 && hk.lastEvent !== 'Stop');
-    const lsRunning = lsFresh && (item.runState === 'RUN_STATE_RUNNING' || item.runState === 'RUN_STATE_CANCELLING');
+    // A row from before a Stop hook is outdated if no newer one arrived within 10 s.
+    const stoppedSince = hk?.lastEvent === 'Stop' && hk.updatedAt > observedAt && hkAge > 10000;
+    const lsRunning = lsFresh && !stoppedSince && (item.runState === 'RUN_STATE_RUNNING' || item.runState === 'RUN_STATE_CANCELLING');
     const running = lsRunning || hookRunning;
     const waiting = Boolean(tr?.waitingForUser && (running || trAge < 180000));
 
@@ -1670,7 +1680,7 @@ const server = createServer(async (req, res) => {
       }
       execAgentApi(['send-message', targetId, message], { projectId: projectId || undefined });
       // Invalidate LS cache & optimistically mark running so UI updates immediately
-      lsConvCache.ts = 0;
+      lsNextRequestAt = 0;
       const prev = prevSessionSnapshot.get(targetId);
       prevSessionSnapshot.set(targetId, { running: true, waiting: false, subIds: prev?.subIds || new Set(), repliedAt: Date.now() });
       sendJson(res, 200, { ok: true });
@@ -1693,7 +1703,7 @@ const server = createServer(async (req, res) => {
       if (title) args.push(`--title=${title.slice(0, 80)}`);
       args.push(message);
       execAgentApi(args, { projectId: projectId || undefined });
-      lsConvCache.ts = 0;
+      lsNextRequestAt = 0;
       sendJson(res, 200, { ok: true });
       return;
     }
