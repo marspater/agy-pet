@@ -1,10 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, symlinkSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync, symlinkSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readHookRecords, writeHookRecord } from '../sidecars/pet/hook-records.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const config = JSON.parse(readFileSync(join(root, 'hooks.json'), 'utf8'));
@@ -36,7 +38,7 @@ test('relative plugin root is rejected',()=>fixture(({marker,run})=>{
 }));
 test('trusted absolute root still records event',()=>fixture(({data,marker,run})=>{
   const r=run({PLUGIN_ROOT:root}); assert.equal(r.status,0,r.stderr); assert.equal(r.stdout.trim(),'{}'); assert.equal(existsSync(marker),false);
-  assert.equal(JSON.parse(readFileSync(join(data,'hook_state.json'),'utf8')).conversations['11111111-2222-3333-4444-555555555555'].mood,'waving');
+  assert.equal(readHookRecords(data).get('11111111-2222-3333-4444-555555555555').mood,'waving');
 }));
 test('hook symlink escaping plugin root is rejected',{skip:process.platform==='win32'},()=>fixture(({dir,cwd,marker,run})=>{
   const plugin=join(dir,'plugin');mkdirSync(join(plugin,'hooks'),{recursive:true});symlinkSync(join(cwd,'hooks','record-event.mjs'),join(plugin,'hooks','record-event.mjs'));
@@ -52,5 +54,31 @@ test('legacy plugin installation never executes a hook',()=>fixture(({home,cwd,m
 
 test('oversized lifecycle input never resumes parsing a later JSON suffix',()=>fixture(({data,run})=>{
   const r=run({PLUGIN_ROOT:root},' '.repeat(1048577)+input);
-  assert.equal(r.status,0,r.stderr);assert.equal(r.stdout.trim(),'{}');assert.equal(existsSync(join(data,'hook_state.json')),false);
+  assert.equal(r.status,0,r.stderr);assert.equal(r.stdout.trim(),'{}');assert.equal(readHookRecords(data).size,0);
 }));
+
+test('parallel hooks do not lose each other\'s records',async()=>{
+  const data=mkdtempSync(join(tmpdir(),'agy-hook-parallel-'));
+  try{
+    const ids=Array.from({length:8},(_,i)=>'0000000'+i+'-aaaa');
+    await Promise.all(ids.map(conversationId=>{
+      const child=spawn(process.execPath,[join(root,'hooks','record-event.mjs')],{env:{...process.env,PLUGIN_DATA:data},stdio:['pipe','ignore','inherit']});
+      child.stdin.end(JSON.stringify({conversationId,hookEventName:'Stop'}));
+      return once(child,'exit');
+    }));
+    assert.deepEqual([...readHookRecords(data).keys()].sort(),ids);
+  }finally{rmSync(data,{recursive:true,force:true});}
+});
+
+test('a hook that resumes late cannot replace a newer event, and old files are pruned',()=>{
+  const data=mkdtempSync(join(tmpdir(),'agy-hook-late-'));
+  try{
+    const now=Date.now(), id='aaaaaaaa-1111';
+    writeHookRecord(data,id,{lastEvent:'Stop',updatedAt:now});
+    writeHookRecord(data,id,{lastEvent:'PostToolUse',updatedAt:now-5000});
+    assert.equal(readHookRecords(data).get(id).lastEvent,'Stop');
+    for(let i=0;i<40;i++) writeHookRecord(data,'bbbbbb'+(10+i),{lastEvent:'Stop',updatedAt:now+i});
+    assert.equal(readHookRecords(data).size,30);
+    assert.equal(readdirSync(join(data,'hook_events')).length,30);
+  }finally{rmSync(data,{recursive:true,force:true});}
+});

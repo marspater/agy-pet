@@ -61,6 +61,8 @@ private func petCarbonHotKeyHandler(
 // Frameless Transparent Floating Panel (supports key focus for Chinese IME!)
 // ---------------------------------------------------------------------------
 final class FloatingPetPanel: NSPanel {
+    // Only the pet must stay on screen; transparent parts of the panel may hang past the menu bar.
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 }
@@ -132,6 +134,7 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
     private var currentScene: String = "minimal"
     private var overlayBackdrop: Bool = false
     private var showSubagents: Bool = true
+    private var subagentsAvailable: Bool = true
     private var hasCompanions: Bool = false
     private var expanded: Bool = false
     private var miniMode: Bool = false
@@ -148,7 +151,21 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
     private var isDragging = false
     private var dragNotifiedJs = false
     private var dragStartMouse: NSPoint = .zero
-    private var dragStartOrigin: NSPoint = .zero
+    private var dragStartHome: NSPoint = .zero
+
+    // Placement: `home` is the pet's horizontal center and the bottom of the pet + dock block, in
+    // screen coordinates. The panel stays inside the screen and the page slides the pet within it,
+    // so the pet itself (not its transparent panel) can reach every screen edge.
+    private var home: NSPoint = .zero
+    private var bodyHalfWidth: CGFloat = 62 // half the visible pet / dock width
+    private var miniHalfWidth: CGFloat = 63 // the same for the mini capsule
+    private var coreHeight: CGFloat = 214   // stage top down to the panel bottom
+    private var headroom: CGFloat = 58      // empty stage above the pet's head
+    private var petFlipped = false          // banners open below the pet
+    private var pushedLayout = ""
+    private var frameAnimationUntil: Date = .distantPast
+    private let homeReferenceWidth: CGFloat = 316 // saved positions are the origin of a panel this wide
+    private let edgeMargin: CGFloat = 6
 
     private var menuOpen = false
     private var lastGazeX: Int = -99999
@@ -237,9 +254,8 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
         let sc = currentScale()
         let stageH = (166.0 * sc).rounded()
         if expanded {
-            let maxH = (NSScreen.main?.visibleFrame.height ?? 900) - 52
             let w = max(348, (316.0 * max(1.0, sc * 0.94)).rounded())
-            let h = min(maxH, max(490, (382.0 + stageH).rounded()))
+            let h = max(490, (382.0 + stageH).rounded())
             return NSSize(width: w, height: h)
         }
         let baseW = max(276, (316.0 * (0.78 + 0.22 * sc)).rounded())
@@ -251,11 +267,11 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
-        let initSize = targetPanelSize()
-        let startOrigin = computeInitialOrigin(size: initSize)
+        home = initialHome()
+        let initFrame = petLayout().frame
 
         panel = FloatingPetPanel(
-            contentRect: NSRect(origin: startOrigin, size: initSize),
+            contentRect: initFrame,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -278,7 +294,7 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
         config.userContentController.add(self, name: "petOverlay")
         config.preferences.setValue(false, forKey: "developerExtrasEnabled")
 
-        webView = TransparentPetWebView(frame: NSRect(origin: .zero, size: initSize), configuration: config)
+        webView = TransparentPetWebView(frame: NSRect(origin: .zero, size: initFrame.size), configuration: config)
         webView.navigationDelegate = self
         webView.autoresizingMask = [.width, .height]
         webView.setValue(false, forKey: "drawsBackground")
@@ -288,22 +304,9 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
         webView.menuDelegate = self
         panel.contentView = webView
 
-        var urlStr = baseUrl
-        let sep = urlStr.contains("?") ? "&" : "?"
-        let scStr = String(format: "%.2f", Double(currentScale()))
-        urlStr += "\(sep)size=\(prefs.size)&scale=\(scStr)"
-        if miniMode { urlStr += "&mini=1" }
-        if prefs.attachMode == "desktop", let side = prefs.edgePeek {
-            let strip = Int(edgePeekVisibleStrip().rounded())
-            urlStr += "&edgePeek=\(side)&peekStrip=\(strip)"
-        }
-        if let url = URL(string: urlStr) {
-            webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10))
-        }
+        loadPage()
 
-        if prefs.attachMode == "desktop", let side = prefs.edgePeek {
-            let tucked = edgePeekOrigin(for: side, size: initSize, revealed: false)
-            panel.setFrameOrigin(tucked)
+        if prefs.attachMode == "desktop", prefs.edgePeek != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                 self?.pushEdgePeekToJs()
             }
@@ -343,10 +346,9 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
         // Global click monitor: clicking anywhere outside the expanded overlay smoothly collapses the banner stack
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             guard let self = self, self.expanded, !self.menuOpen, self.panel != nil else { return }
-            let pt = NSEvent.mouseLocation
-            if !self.panel.frame.contains(pt) {
-                self.webView.evaluateJavaScript("window.__petOverlay && window.__petOverlay.collapsePopover()", completionHandler: nil)
-            }
+            self.releaseInputFocus() // the click already chose the next app
+            // Global monitors only see clicks that went to other apps, including through transparent panel areas.
+            self.webView.evaluateJavaScript("window.__petOverlay && window.__petOverlay.collapsePopover()", completionHandler: nil)
         }
 
         // 25Hz global mouse gaze tracking + smart multi-rect click-through + edge-peek hover
@@ -385,6 +387,21 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
                 }
             }
             if let t = watchdogTimer { RunLoop.main.add(t, forMode: .common) }
+        }
+    }
+
+    private func loadPage() {
+        var urlStr = baseUrl
+        let sep = urlStr.contains("?") ? "&" : "?"
+        let scStr = String(format: "%.2f", Double(currentScale()))
+        urlStr += "\(sep)size=\(prefs.size)&scale=\(scStr)"
+        if miniMode { urlStr += "&mini=1" }
+        if prefs.attachMode == "desktop", let side = prefs.edgePeek {
+            let strip = Int(edgePeekVisibleStrip().rounded())
+            urlStr += "&edgePeek=\(side)&peekStrip=\(strip)"
+        }
+        if let url = URL(string: urlStr) {
+            webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10))
         }
     }
 
@@ -533,7 +550,7 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
         if miniMode {
             applyMiniMode(false, notifyJs: true)
         }
-        applyDesiredSizeIfNeeded()
+        applyLayout()
         if notifyJs {
             let hudArg = showHud ? "true" : "false"
             webView.evaluateJavaScript("window.__petOverlay && window.__petOverlay.setScale(\(rounded), \(hudArg))", completionHandler: nil)
@@ -557,7 +574,7 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
             expanded = false
         }
         savePrefs()
-        applyDesiredSizeIfNeeded()
+        applyLayout()
         if notifyJs {
             webView.evaluateJavaScript("window.__petOverlay && window.__petOverlay.setMiniMode(\(on ? "true" : "false"))", completionHandler: nil)
         }
@@ -569,13 +586,15 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
     // -----------------------------------------------------------------------
     // Wave 2: Screen Edge-Docking Peek ("偷看")
     // -----------------------------------------------------------------------
-    private func activeScreen(for rect: NSRect) -> NSScreen {
-        let mid = NSPoint(x: rect.midX, y: rect.midY)
-        return NSScreen.screens.first(where: { $0.frame.contains(mid) })
-            ?? NSScreen.screens.first(where: { $0.frame.intersects(rect) })
-            ?? NSScreen.main
-            ?? NSScreen.screens[0]
+    private func screen(near pt: NSPoint) -> NSScreen? {
+        NSScreen.screens.min { distance(from: pt, to: $0.frame) < distance(from: pt, to: $1.frame) }
     }
+
+    private func distance(from pt: NSPoint, to r: NSRect) -> CGFloat {
+        hypot(max(r.minX - pt.x, 0, pt.x - r.maxX), max(r.minY - pt.y, 0, pt.y - r.maxY))
+    }
+
+    private var homeScreen: NSScreen? { screen(near: NSPoint(x: home.x, y: home.y + 60)) }
 
     private func edgePeekVisibleStrip() -> CGFloat {
         if miniMode { return 48 }
@@ -584,19 +603,107 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
         return (base * min(1.35, max(0.75, sc))).rounded()
     }
 
-    private func edgePeekOrigin(for side: String, size: NSSize, revealed: Bool) -> NSPoint {
-        let cur = panel?.frame ?? NSRect(x: prefs.desktopX ?? 0, y: prefs.desktopY ?? 80, width: size.width, height: size.height)
-        let scr = activeScreen(for: cur)
+    private var bodyMetrics: (half: CGFloat, core: CGFloat, headroom: CGFloat) {
+        miniMode ? (miniHalfWidth, 50, 0) : (bodyHalfWidth, coreHeight, headroom)
+    }
+
+    private func clampedHome(_ p: NSPoint, on scr: NSScreen) -> NSPoint {
         let vf = scr.visibleFrame
-        let y = min(max(cur.origin.y, vf.minY + 10), max(vf.minY + 10, vf.maxY - size.height - 10))
-        let x: CGFloat
-        if revealed {
-            x = (side == "left") ? (vf.minX + 10) : (vf.maxX - size.width - 10)
-        } else {
-            let visibleStrip = edgePeekVisibleStrip()
-            x = (side == "left") ? (vf.minX - size.width + visibleStrip) : (vf.maxX - visibleStrip)
+        let m = bodyMetrics
+        let minX = vf.minX + m.half + edgeMargin
+        let maxX = vf.maxX - m.half - edgeMargin
+        let minY = scr.frame.minY - 10 + edgeMargin // the dock pill sits 10pt above the panel bottom
+        let maxY = vf.maxY - edgeMargin - m.core + m.headroom
+        return NSPoint(x: min(max(p.x, minX), max(minX, maxX)), y: min(max(p.y, minY), max(minY, maxY)))
+    }
+
+    private func petLayout() -> (frame: NSRect, shift: CGFloat, flipped: Bool) {
+        let size = targetPanelSize()
+        guard let scr = homeScreen else { return (NSRect(origin: home, size: size), 0, false) }
+        let vf = scr.visibleFrame
+        let m = bodyMetrics
+        let side = prefs.attachMode == "desktop" && !isDragging ? prefs.edgePeek : nil
+        var pos = home
+        if side == "left" { pos.x = vf.minX }
+        if side == "right" { pos.x = vf.maxX }
+        if !isDragging { pos = clampedHome(pos, on: scr) }
+
+        // Open banners below the pet when there is too little room above its head.
+        var flipped = petFlipped && !miniMode
+        if !isDragging && !miniMode {
+            let above = vf.maxY - (pos.y + m.core - m.headroom)
+            let below = pos.y - vf.minY
+            flipped = above < (expanded ? 330 : 100) && below > above
         }
-        return NSPoint(x: x.rounded(), y: y.rounded())
+        var height = size.height
+        let top = pos.y + m.core
+        if expanded { height = min(height, max(m.core, flipped ? top - vf.minY : vf.maxY - pos.y)) }
+        let y = (flipped ? top - height : pos.y).rounded()
+
+        if let side = side, !edgePeekRevealed {
+            let strip = edgePeekVisibleStrip()
+            let x = side == "left" ? vf.minX - size.width + strip : vf.maxX - strip
+            // The page draws the tucked pet in the visible strip itself; the capsule has to slide there.
+            let slide = miniMode ? (size.width / 2 - m.half - edgeMargin) * (side == "left" ? 1 : -1) : 0
+            return (NSRect(x: x.rounded(), y: y, width: size.width, height: height.rounded()), slide.rounded(), flipped)
+        }
+        let x = min(max(pos.x - size.width / 2, vf.minX), max(vf.minX, vf.maxX - size.width)).rounded()
+        let shift = (pos.x - x - size.width / 2).rounded()
+        return (NSRect(x: x, y: y, width: size.width, height: height.rounded()), shift, flipped)
+    }
+
+    private func pushLayoutToJs(shift: CGFloat, flipped: Bool, animated: Bool) {
+        let args = "\(Int(shift)), \(flipped)"
+        guard args != pushedLayout else { return }
+        pushedLayout = args
+        webView?.evaluateJavaScript("window.__petOverlay && window.__petOverlay.setPetLayout(\(args), \(animated))", completionHandler: nil)
+    }
+
+    private func applyLayout(animated: Bool = false) {
+        guard panel != nil, animated || isDragging || Date() >= frameAnimationUntil else { return }
+        let next = petLayout()
+        petFlipped = next.flipped
+        pushLayoutToJs(shift: next.shift, flipped: next.flipped, animated: animated)
+        let old = panel.frame
+        guard old != next.frame else { return }
+        let resized = old.size != next.frame.size
+        if resized { resizeGraceUntil = Date().addingTimeInterval(0.32) }
+        if animated {
+            frameAnimationUntil = Date().addingTimeInterval(0.28)
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.24
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().setFrame(next.frame, display: true)
+            }
+        } else if resized {
+            panel.setFrame(next.frame, display: true)
+        } else {
+            panel.setFrameOrigin(next.frame.origin)
+        }
+        guard resized else { return }
+        let syncJs = "window.__petOverlay && window.__petOverlay.syncBounds && window.__petOverlay.syncBounds()"
+        for delay in animated ? [0.04, 0.30] : [0.04, 0.14] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.webView.evaluateJavaScript(syncJs, completionHandler: nil)
+            }
+        }
+    }
+
+    /// Ends a running slide at its destination so it cannot fight a drag.
+    private func finishFrameAnimation() {
+        guard Date() < frameAnimationUntil else { return }
+        frameAnimationUntil = .distantPast
+        let target = petLayout().frame
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0
+            panel.animator().setFrame(target, display: true)
+        }
+    }
+
+    private func saveHome() {
+        prefs.desktopX = Double(home.x - homeReferenceWidth / 2)
+        prefs.desktopY = Double(home.y)
+        savePrefs()
     }
 
     private func pushEdgePeekToJs() {
@@ -607,17 +714,8 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
     }
 
     private func applyEdgePeekPosition(animated: Bool) {
-        guard prefs.attachMode == "desktop", let side = prefs.edgePeek, panel != nil else { return }
-        let target = edgePeekOrigin(for: side, size: panel.frame.size, revealed: edgePeekRevealed)
-        if animated {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = edgePeekRevealed ? 0.22 : 0.26
-                ctx.timingFunction = CAMediaTimingFunction(name: edgePeekRevealed ? .easeOut : .easeInEaseOut)
-                panel.animator().setFrameOrigin(target)
-            }
-        } else {
-            panel.setFrameOrigin(target)
-        }
+        guard prefs.attachMode == "desktop", prefs.edgePeek != nil, panel != nil else { return }
+        applyLayout(animated: animated)
         pushEdgePeekToJs()
     }
 
@@ -632,6 +730,9 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
     private func setEdgePeekDock(_ side: String?) {
         edgeTuckTimer?.invalidate()
         edgeTuckTimer = nil
+        if side == nil, let old = prefs.edgePeek, let scr = homeScreen {
+            home = clampedHome(NSPoint(x: old == "left" ? scr.visibleFrame.minX : scr.visibleFrame.maxX, y: home.y), on: scr)
+        }
         prefs.edgePeek = side
         if side != nil {
             prefs.attachMode = "desktop"
@@ -639,34 +740,21 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
             edgePeekTuckGraceUntil = Date().addingTimeInterval(0.75)
             savePrefs()
             applyEdgePeekPosition(animated: true)
-            prefs.desktopY = Double(panel.frame.origin.y)
-            savePrefs()
         } else {
             edgePeekRevealed = true
-            let scr = activeScreen(for: panel.frame)
-            let vf = scr.visibleFrame
-            var nx = panel.frame.origin.x
-            if nx < vf.minX + 14 { nx = vf.minX + 14 }
-            if nx + panel.frame.width > vf.maxX - 14 { nx = vf.maxX - panel.frame.width - 14 }
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.22
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                panel.animator().setFrameOrigin(NSPoint(x: nx.rounded(), y: panel.frame.origin.y))
-            }
-            prefs.desktopX = Double(nx.rounded())
-            prefs.desktopY = Double(panel.frame.origin.y)
-            savePrefs()
+            applyLayout(animated: true)
+            saveHome()
             pushEdgePeekToJs()
         }
     }
 
     @objc private func handleActiveSpaceChanged() {
         let reinforce = { [weak self] in
-            guard let self = self, self.panel != nil, !self.userHidden else { return }
+            guard let self = self, self.panel != nil, !self.userHidden, !self.fullscreenHidden else { return }
             self.panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
             self.panel.level = .statusBar
             if self.prefs.attachMode == "desktop" {
-                self.ensureOnScreen()
+                self.applyLayout()
                 self.panel.orderFrontRegardless()
             } else {
                 self.tickWindowAnchor()
@@ -677,9 +765,9 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
     }
 
     @objc private func handleScreenParametersChanged() {
-        guard !userHidden else { return }
+        guard !userHidden, !fullscreenHidden else { return }
         if prefs.attachMode == "desktop" {
-            ensureOnScreen()
+            applyLayout()
             panel.orderFrontRegardless()
         } else {
             tickWindowAnchor()
@@ -689,7 +777,17 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
     // -----------------------------------------------------------------------
     // Activate Antigravity Window & Focus Management for Chinese Pinyin IME
     // -----------------------------------------------------------------------
+    private func releaseInputFocus() {
+        inputFocused = false
+        previousFrontApp = nil
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        releaseInputFocus()
+    }
+
     private func activateAntigravity() {
+        releaseInputFocus()
         for app in NSWorkspace.shared.runningApplications {
             if app.bundleIdentifier == "com.google.antigravity" ||
                (app.localizedName == "Antigravity" && app.bundleIdentifier?.contains("helper") != true) {
@@ -712,6 +810,7 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
     }
 
     private func setInputFocusMode(_ active: Bool) {
+        let hadFocus = inputFocused
         inputFocused = active
         if active {
             if let front = NSWorkspace.shared.frontmostApplication,
@@ -726,6 +825,11 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
             }
             panel.makeKeyAndOrderFront(nil)
         } else {
+            // Hand focus back only if the pet still holds it; the user may have moved on already.
+            guard hadFocus, NSApp.isActive else {
+                previousFrontApp = nil
+                return
+            }
             if let prev = previousFrontApp, !prev.isTerminated {
                 if #available(macOS 14.0, *) {
                     NSApp.yieldActivation(to: prev)
@@ -757,67 +861,58 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
                 }
             }
             if isDragging {
-                panel.setFrameOrigin(NSPoint(x: dragStartOrigin.x + dx, y: dragStartOrigin.y + dy))
+                home = NSPoint(x: dragStartHome.x + dx, y: dragStartHome.y + dy)
+                applyLayout()
             }
         } else if event.type == .leftMouseUp {
-            let wasDragging = isDragging
-            possibleDrag = false
-            isDragging = false
-            dragNotifiedJs = false
-            if wasDragging {
-                persistDraggedPosition()
-            }
+            endDrag()
+        }
+    }
+
+    private func endDrag() {
+        let wasDragging = isDragging
+        possibleDrag = false
+        isDragging = false
+        dragNotifiedJs = false
+        if wasDragging {
+            persistDraggedPosition()
         }
     }
 
     private func persistDraggedPosition() {
-        var frame = panel.frame
+        guard let scr = homeScreen else { return }
+        let vf = scr.visibleFrame
+        let half = bodyMetrics.half
         if prefs.attachMode == "antigravity", let agy = lastAgyFrame ?? findAntigravityWindowState()?.frame {
-            prefs.offsetFromRight = Double(agy.maxX - frame.maxX)
-            prefs.offsetFromBottom = Double(frame.minY - agy.minY)
-        } else {
-            let scr = activeScreen(for: frame)
-            let vf = scr.visibleFrame
-            // Pushing clearly past left or right screen wall activates Edge-Docking Peek ("偷看")!
-            if frame.minX < vf.minX - 28 {
-                prefs.edgePeek = "left"
-                edgePeekRevealed = false
-                prefs.desktopY = Double(frame.origin.y)
-                savePrefs()
-                applyEdgePeekPosition(animated: true)
-                return
-            } else if frame.maxX > vf.maxX + 28 {
-                prefs.edgePeek = "right"
-                edgePeekRevealed = false
-                prefs.desktopY = Double(frame.origin.y)
-                savePrefs()
-                applyEdgePeekPosition(animated: true)
-                return
-            }
-
-            // Dragging back onto the screen naturally undocks Edge Peek
-            if prefs.edgePeek != nil {
-                prefs.edgePeek = nil
-                edgePeekRevealed = true
-                pushEdgePeekToJs()
-            }
-
-            // Gentle screen-edge magnetic snapping (within 26px of visible screen margins)
-            let margin: CGFloat = 14
-            let snapThreshold: CGFloat = 26
-            if abs(frame.minX - vf.minX) < snapThreshold {
-                frame.origin.x = vf.minX + margin
-            } else if abs(vf.maxX - frame.maxX) < snapThreshold {
-                frame.origin.x = vf.maxX - frame.width - margin
-            }
-            if abs(frame.minY - vf.minY) < snapThreshold {
-                frame.origin.y = vf.minY + margin
-            }
-            panel.setFrameOrigin(frame.origin)
-            prefs.desktopX = Double(frame.origin.x)
-            prefs.desktopY = Double(frame.origin.y)
+            home = clampedHome(home, on: scr)
+            prefs.offsetFromRight = Double(agy.maxX - home.x - homeReferenceWidth / 2)
+            prefs.offsetFromBottom = Double(home.y - agy.minY)
+            savePrefs()
+            applyLayout()
+            return
         }
-        savePrefs()
+        // Pushing the pet itself past an outer screen wall activates Edge-Docking Peek ("偷看")!
+        let pastLeft = vf.minX - (home.x - half)
+        let pastRight = home.x + half - vf.maxX
+        let midY = home.y + 60
+        if pastLeft > 28, !isPointOnAnyScreen(NSPoint(x: scr.frame.minX - 20, y: midY)) {
+            prefs.edgePeek = "left"
+        } else if pastRight > 28, !isPointOnAnyScreen(NSPoint(x: scr.frame.maxX + 20, y: midY)) {
+            prefs.edgePeek = "right"
+        } else {
+            prefs.edgePeek = nil // dragging back onto the screen undocks
+        }
+        edgePeekRevealed = prefs.edgePeek == nil
+
+        // Gentle magnetic snapping within 26pt of the screen edges
+        let snap: CGFloat = 26
+        if pastLeft > -snap { home.x = vf.minX + half + edgeMargin }
+        if pastRight > -snap { home.x = vf.maxX - half - edgeMargin }
+        if abs(home.y - vf.minY) < snap { home.y = vf.minY - 10 + edgeMargin }
+        home = clampedHome(home, on: scr)
+        saveHome()
+        applyLayout(animated: prefs.edgePeek != nil)
+        pushEdgePeekToJs()
     }
 
     // -----------------------------------------------------------------------
@@ -863,14 +958,8 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
 
         guard let frame = agyFrame else { return nil }
 
-        let petRect = panel?.frame ?? NSRect(
-            x: frame.maxX - 250,
-            y: frame.minY + 14,
-            width: 236,
-            height: 258
-        )
-        // Check occlusion at bottom-center (where the pet stands)
-        let anchorPt = NSPoint(x: petRect.midX, y: petRect.minY + 90)
+        // Check occlusion where the pet stands
+        let anchorPt = NSPoint(x: home.x, y: home.y + 90)
         let occluded = windowsAbove.contains { $0.contains(anchorPt) }
         return (frame, occluded)
     }
@@ -879,95 +968,28 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
         NSScreen.screens.contains { $0.frame.contains(pt) }
     }
 
-    private func defaultDesktopOrigin(size: NSSize) -> NSPoint {
+    private func homeFollowing(_ agy: NSRect) -> NSPoint {
+        NSPoint(
+            x: agy.maxX - CGFloat(prefs.offsetFromRight) - homeReferenceWidth / 2,
+            y: agy.minY + CGFloat(prefs.offsetFromBottom)
+        )
+    }
+
+    private func bottomRightHome() -> NSPoint {
+        let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        return NSPoint(x: vf.maxX - 28 - homeReferenceWidth / 2, y: vf.minY + 18)
+    }
+
+    private func initialHome() -> NSPoint {
+        if prefs.attachMode == "desktop", let dx = prefs.desktopX, let dy = prefs.desktopY {
+            let saved = NSPoint(x: CGFloat(dx) + homeReferenceWidth / 2, y: CGFloat(dy))
+            if isPointOnAnyScreen(NSPoint(x: saved.x, y: saved.y + 40)) { return saved }
+        }
         if let st = findAntigravityWindowState() {
             lastAgyFrame = st.frame
-            let raw = NSRect(
-                x: st.frame.maxX - size.width - CGFloat(prefs.offsetFromRight),
-                y: st.frame.minY + CGFloat(prefs.offsetFromBottom),
-                width: size.width,
-                height: size.height
-            )
-            return clampHorizontallyToScreen(raw).origin
+            return homeFollowing(st.frame)
         }
-        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-        return NSPoint(x: screen.maxX - size.width - 28, y: screen.minY + 18)
-    }
-
-    private func computeInitialOrigin(size: NSSize) -> NSPoint {
-        if prefs.attachMode == "desktop" {
-            if let dx = prefs.desktopX, let dy = prefs.desktopY {
-                let anchor = NSPoint(x: CGFloat(dx) + size.width / 2, y: CGFloat(dy) + 40)
-                if isPointOnAnyScreen(anchor) {
-                    return NSPoint(x: dx, y: dy)
-                }
-            }
-            return defaultDesktopOrigin(size: size)
-        }
-        return defaultDesktopOrigin(size: size)
-    }
-
-    private func ensureOnScreen() {
-        guard panel != nil else { return }
-        if prefs.attachMode == "desktop", let side = prefs.edgePeek {
-            let target = edgePeekOrigin(for: side, size: panel.frame.size, revealed: edgePeekRevealed)
-            if abs(panel.frame.origin.x - target.x) > 2 || abs(panel.frame.origin.y - target.y) > 2 {
-                panel.setFrameOrigin(target)
-            }
-            return
-        }
-        let frame = panel.frame
-        let anchor = NSPoint(x: frame.midX, y: frame.minY + 40)
-        if !isPointOnAnyScreen(anchor) {
-            let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-            let safeOrigin = NSPoint(x: screen.maxX - frame.width - 28, y: screen.minY + 18)
-            panel.setFrameOrigin(safeOrigin)
-        }
-    }
-
-    private func clampHorizontallyToScreen(_ rect: NSRect) -> NSRect {
-        let mid = NSPoint(x: rect.midX, y: rect.minY + 40)
-        guard let scr = NSScreen.screens.first(where: { $0.frame.contains(mid) }) ?? NSScreen.main else {
-            return rect
-        }
-        let vf = scr.visibleFrame
-        var nx = rect.origin.x
-        if nx < vf.minX + 6 { nx = vf.minX + 6 }
-        if nx + rect.width > vf.maxX - 6 { nx = vf.maxX - rect.width - 6 }
-        return NSRect(x: nx, y: rect.origin.y, width: rect.width, height: rect.height)
-    }
-
-    private func applyDesiredSizeIfNeeded() {
-        guard panel != nil else { return }
-        let desired = targetPanelSize()
-        let old = panel.frame
-        if abs(old.width - desired.width) > 1 || abs(old.height - desired.height) > 1 {
-            let nextRect: NSRect
-            if prefs.attachMode == "desktop", let side = prefs.edgePeek {
-                let origin = edgePeekOrigin(for: side, size: desired, revealed: edgePeekRevealed)
-                nextRect = NSRect(origin: origin, size: desired)
-            } else {
-                // Keep bottom-center (pet feet!) locked at the exact same pixel when expanding/zooming!
-                nextRect = clampHorizontallyToScreen(NSRect(
-                    x: old.midX - desired.width / 2,
-                    y: old.minY,
-                    width: desired.width,
-                    height: desired.height
-                ))
-            }
-            resizeGraceUntil = Date().addingTimeInterval(0.32)
-            panel.setFrame(nextRect, display: true)
-            if prefs.attachMode == "desktop", prefs.edgePeek != nil {
-                pushEdgePeekToJs()
-            }
-            let syncJs = "window.__petOverlay && window.__petOverlay.syncBounds && window.__petOverlay.syncBounds()"
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
-                self?.webView.evaluateJavaScript(syncJs, completionHandler: nil)
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
-                self?.webView.evaluateJavaScript(syncJs, completionHandler: nil)
-            }
-        }
+        return bottomRightHome()
     }
 
     private func isOtherAppFullscreen() -> Bool {
@@ -977,11 +999,21 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
         let frontName = front.localizedName ?? ""
         if frontName == "Antigravity" || frontName == "Finder" || frontName == "Dock" { return false }
 
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
             return false
         }
         let screens = NSScreen.screens
         guard !screens.isEmpty else { return false }
+
+        // On notched displays a fullscreen window is no taller than a zoomed one, but macOS puts a
+        // backdrop right above the wallpaper level only behind real fullscreen windows.
+        let backdropLayer = Int(CGWindowLevelForKey(.desktopWindow)) + 1
+        let backdrops: [CGRect] = list.compactMap { info in
+            guard info[kCGWindowLayer as String] as? Int == backdropLayer,
+                  info[kCGWindowOwnerName as String] as? String == "WindowManager",
+                  let bounds = info[kCGWindowBounds as String] as? [String: Any] else { return nil }
+            return CGRect(dictionaryRepresentation: bounds as CFDictionary)
+        }
 
         for info in list {
             let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
@@ -994,10 +1026,12 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
             }
             // True macOS fullscreen covers the entire display frame (including the menu bar),
             // whereas a maximized normal window leaves menu bar / dock visible.
-            for scr in screens {
-                if cgRect.width >= scr.frame.width - 2 && cgRect.height >= scr.frame.height - 2 {
-                    return true
-                }
+            let center = NSPoint(x: cgRect.midX, y: screens[0].frame.height - cgRect.midY)
+            guard let scr = screens.first(where: { $0.frame.contains(center) }) else { continue }
+            let onBackdrop = backdrops.contains { $0.contains(CGPoint(x: cgRect.midX, y: cgRect.midY)) }
+            let fullHeight = scr.frame.height - (onBackdrop ? scr.safeAreaInsets.top + 1 : 0)
+            if cgRect.width >= scr.frame.width - 2 && cgRect.height >= fullHeight - 2 {
+                return true
             }
         }
         return false
@@ -1025,10 +1059,8 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
             fullscreenHidden = false
         }
 
-        applyDesiredSizeIfNeeded()
-
         if prefs.attachMode == "desktop" {
-            ensureOnScreen()
+            applyLayout()
             if !panel.isVisible {
                 panel.orderFrontRegardless()
             }
@@ -1037,16 +1069,8 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
 
         if let st = findAntigravityWindowState() {
             lastAgyFrame = st.frame
-            if !expanded {
-                let rawOrigin = NSPoint(
-                    x: st.frame.maxX - panel.frame.width - CGFloat(prefs.offsetFromRight),
-                    y: st.frame.minY + CGFloat(prefs.offsetFromBottom)
-                )
-                let clamped = clampHorizontallyToScreen(NSRect(origin: rawOrigin, size: panel.frame.size))
-                if abs(panel.frame.origin.x - clamped.origin.x) > 1.5 || abs(panel.frame.origin.y - clamped.origin.y) > 1.5 {
-                    panel.setFrameOrigin(clamped.origin)
-                }
-            }
+            if !expanded { home = homeFollowing(st.frame) }
+            applyLayout()
             let shouldShow = !st.occluded || menuOpen || expanded || inputFocused
             if shouldShow && !panel.isVisible {
                 panel.orderFrontRegardless()
@@ -1065,6 +1089,7 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
     // -----------------------------------------------------------------------
     private func tickPointerAndHitTest() {
         guard panel != nil, panel.isVisible else { return }
+        if possibleDrag && NSEvent.pressedMouseButtons & 1 == 0 { endDrag() } // missed the mouse-up
 
         let mouse = NSEvent.mouseLocation
         let frame = panel.frame
@@ -1074,8 +1099,8 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
         // Edge-Docking Peek hover-to-slide-out & auto-tuck
         let tuckedStageBand: NSRect = {
             if miniMode { return frame.insetBy(dx: -8, dy: -6) }
-            let bandH = min(frame.height, (56.0 + 166.0 * currentScale()).rounded())
-            return NSRect(x: frame.minX - 6, y: frame.minY - 4, width: frame.width + 12, height: bandH + 10)
+            let bottom = petFlipped ? frame.maxY - coreHeight : frame.minY
+            return NSRect(x: frame.minX - 6, y: bottom - 4, width: frame.width + 12, height: coreHeight + 10)
         }()
         if prefs.attachMode == "desktop", prefs.edgePeek != nil, !isDragging && !possibleDrag {
             let hoverZone = edgePeekRevealed ? frame.insetBy(dx: -8, dy: -6) : tuckedStageBand
@@ -1144,6 +1169,20 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
         decisionHandler(navigationResponse.isForMainFrame && isTrustedPage(navigationResponse.response.url) ? .allow : .cancel)
     }
 
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        pushedLayout = ""
+        applyLayout()
+        if prefs.edgePeek != nil { pushEdgePeekToJs() }
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        loadPage()
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.loadPage() }
+    }
+
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         let origin = message.frameInfo.securityOrigin
         guard message.name == "petOverlay", message.frameInfo.isMainFrame,
@@ -1156,11 +1195,18 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
 
         switch msgType {
         case "beginPossibleDrag":
+            // The message is async: on a quick tap the button may already be up again.
+            guard NSEvent.pressedMouseButtons & 1 == 1 else { break }
+            finishFrameAnimation()
+            let now = petLayout()
             possibleDrag = true
             isDragging = false
             dragNotifiedJs = false
             dragStartMouse = NSEvent.mouseLocation
-            dragStartOrigin = panel.frame.origin
+            dragStartHome = NSPoint(
+                x: now.frame.midX + now.shift,
+                y: now.flipped ? now.frame.maxY - bodyMetrics.core : now.frame.minY
+            )
             panel.ignoresMouseEvents = false
 
         case "openContextMenu":
@@ -1177,7 +1223,7 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
                 if exp && prefs.edgePeek != nil && !edgePeekRevealed {
                     setEdgePeekRevealed(true, animated: true)
                 }
-                applyDesiredSizeIfNeeded()
+                applyLayout()
             }
 
         case "setScale":
@@ -1201,7 +1247,7 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
             if let exp = body["expanded"] as? Bool {
                 if expanded != exp {
                     expanded = exp
-                    applyDesiredSizeIfNeeded()
+                    applyLayout()
                 }
             }
             if let on = body["mini"] as? Bool, on != miniMode {
@@ -1217,11 +1263,24 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
             if let sc = body["scene"] as? String, !sc.isEmpty { currentScene = sc }
             if let bg = body["overlayBackdrop"] as? Bool { overlayBackdrop = bg }
             if let sub = body["showSubagents"] as? Bool { showSubagents = sub }
+            if let ok = body["subagentsAvailable"] as? Bool { subagentsAvailable = ok }
             if let hc = body["hasCompanions"] as? Bool {
                 if hasCompanions != hc {
                     hasCompanions = hc
-                    applyDesiredSizeIfNeeded()
+                    applyLayout()
                 }
+            }
+            if let half = body["bodyHalf"] as? Double, let core = body["coreHeight"] as? Double,
+               let room = body["headroom"] as? Double, half > 0, core > 0, room >= 0,
+               CGFloat(half) != bodyHalfWidth || CGFloat(core) != coreHeight || CGFloat(room) != headroom {
+                bodyHalfWidth = CGFloat(half)
+                coreHeight = CGFloat(core)
+                headroom = CGFloat(room)
+                if !possibleDrag { applyLayout() }
+            }
+            if let half = body["miniHalf"] as? Double, half > 0, CGFloat(half) != miniHalfWidth {
+                miniHalfWidth = CGFloat(half)
+                if !possibleDrag { applyLayout() }
             }
             if let rawRects = body["rects"] as? [[String: Any]] {
                 let parsed: [CGRect] = rawRects.compactMap { r in
@@ -1464,6 +1523,7 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
         subItem.target = self
         subItem.image = sfIcon("person.2")
         subItem.state = showSubagents ? .on : .off
+        subItem.isEnabled = subagentsAvailable
         menu.addItem(subItem)
 
         menu.addItem(.separator())
@@ -1555,8 +1615,8 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
             pushEdgePeekToJs()
         }
         if mode == "desktop" {
-            prefs.desktopX = Double(panel.frame.origin.x)
-            prefs.desktopY = Double(panel.frame.origin.y)
+            if let scr = homeScreen { home = clampedHome(home, on: scr) }
+            saveHome()
         }
         savePrefs()
         tickWindowAnchor()
@@ -1572,11 +1632,8 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
         prefs.offsetFromRight = 36
         prefs.offsetFromBottom = 14
         if prefs.attachMode == "desktop" {
-            let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-            let origin = NSPoint(x: screen.maxX - panel.frame.width - 28, y: screen.minY + 18)
-            prefs.desktopX = Double(origin.x)
-            prefs.desktopY = Double(origin.y)
-            panel.setFrameOrigin(origin)
+            home = bottomRightHome()
+            saveHome()
             panel.orderFrontRegardless()
         }
         savePrefs()
@@ -1605,7 +1662,7 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
         let next = !showSubagents
         showSubagents = next
         webView.evaluateJavaScript("window.__petOverlay && window.__petOverlay.toggleSubagents(\(next ? "true" : "false"))", completionHandler: nil)
-        applyDesiredSizeIfNeeded()
+        applyLayout()
     }
 
     @objc private func menuHide() {
@@ -1613,7 +1670,8 @@ final class PetOverlayApp: NSObject, NSApplicationDelegate, WKScriptMessageHandl
     }
 
     @objc private func menuQuit() {
-        NSApp.terminate(nil)
+        removeHiddenStatusItem()
+        exit(10) // tells the sidecar the user quit, so it does not auto-start the pet next time
     }
 }
 

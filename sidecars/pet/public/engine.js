@@ -308,6 +308,13 @@
       };
     }
 
+    // Top of the drawn pet; the built-in sprites are about 20 units shorter than their hitbox.
+    getMainHeadY() {
+      const kind = this.petsById.get(this.main.petId)?.kind;
+      const slack = kind === 'spritesheet' || kind === 'single_image' ? 0 : 20 * this.mainScale();
+      return Math.round(this.getMainHitbox().y + slack);
+    }
+
     #hitTestMain(px, py) {
       const hb = this.getMainHitbox();
       return px >= hb.x && px <= hb.x + hb.w && py >= hb.y && py <= hb.y + hb.h;
@@ -419,6 +426,14 @@
 
     setPetsCatalog(pets, tokenUrlFn) {
       this.petsById.clear();
+      const now = Date.now();
+      for (const cache of [this.spriteCache, this.singleImageCache]) {
+        for (const [id, rec] of cache) {
+          const url = (pets || []).find((p) => p.id === id)?.sheetUrl;
+          const replaced = rec.sheetUrl !== url; // re-hatched under the same id, or deleted
+          if (replaced || (rec.error && now - rec.requestedAt > 5000)) cache.delete(id);
+        }
+      }
       for (const p of pets || []) {
         this.petsById.set(p.id, p);
         if (p.kind === 'spritesheet' && !this.spriteCache.has(p.id)) {
@@ -428,9 +443,10 @@
               this.onSpriteLoaded?.(p.id);
             })
           );
+          Object.assign(this.spriteCache.get(p.id), { requestedAt: now, sheetUrl: p.sheetUrl });
         } else if (p.kind === 'single_image' && !this.singleImageCache.has(p.id)) {
           const img = new Image();
-          const rec = { img, loaded: false, error: false };
+          const rec = { img, loaded: false, error: false, requestedAt: now, sheetUrl: p.sheetUrl };
           img.onload = () => {
             rec.loaded = true;
             this.onSpriteLoaded?.(p.id);

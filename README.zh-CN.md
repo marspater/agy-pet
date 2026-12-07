@@ -102,7 +102,7 @@ ln -sfn "$(pwd)/agy-pet" ~/.gemini/config/plugins/agy-pet
 agy-pet/
 ├── plugin.json                     # 官方插件清单（v0.6.0）
 ├── hooks.json                      # 只读生命周期 Hooks（SessionStart / PreInvocation / PostToolUse / Stop）
-├── hooks/record-event.mjs          # <15ms 零依赖事件记录器 -> PLUGIN_DATA/hook_state.json
+├── hooks/record-event.mjs          # <15ms 零依赖事件记录器 -> PLUGIN_DATA/hook_events/
 ├── sidecars/pet/
 │   ├── sidecar.json                # 官方侧边辅窗 Web UI 配置
 │   ├── main.mjs                    # 本地服务：1-PNG 上传删除、Codex 扫描、多会话提醒、SSE 桥接、旧数据迁移

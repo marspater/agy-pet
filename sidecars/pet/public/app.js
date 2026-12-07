@@ -115,6 +115,8 @@
   let currentScale = 1.0;
   let lastSyncedProfileScale = null;
   let scaleSaveTimer = null;
+  let scaleHoldUntil = 0; // ignore the saved scale while a newer one is on its way to the server
+  let lastBusyCount = 0;
   let miniMode = false;
   let miniDragMoved = false;
   let edgePeekSide = '';
@@ -261,6 +263,13 @@
       window.sidecar.ui.toggleConversation(targetId);
       if (stackExpanded) setStackExpanded(false);
       if (labelTitle) showToast(t('toastJumped', { title: labelTitle.slice(0, 18) }), 1600);
+      return;
+    }
+
+    if (!currentSnapshot?.capabilities?.hostSdk) {
+      postNative({ type: 'activateAntigravity' });
+      if (stackExpanded) setStackExpanded(false);
+      showToast(t('jumpDisabled'), 2600);
       return;
     }
 
@@ -576,7 +585,7 @@
     alertHideTimer = setTimeout(() => {
       if (bannerHovering) return;
       clearActiveAlert();
-      if (currentSnapshot) renderBannerDeck(currentSnapshot, { force: true });
+      if (currentSnapshot) renderBannerDeck(currentSnapshot);
       syncNativeBounds();
     }, ms);
   }
@@ -614,7 +623,7 @@
       alertBatchCompletedCount = Math.max(2, alertBatchCompletedCount + 1);
       activeAlert = { ...alert, batchCount: alertBatchCompletedCount };
       alertCreatedAt = now;
-    } else if (!activeAlert || incomingPrio >= currentPrio) {
+    } else if (!activeAlert || incomingPrio >= currentPrio || alert.conversationId === activeAlert.conversationId) {
       activeAlert = alert;
       alertBatchCompletedCount = alert.kind === 'completed' ? 1 : 0;
       alertCreatedAt = now;
@@ -626,7 +635,7 @@
     if (alert.parentConversationId) dismissedBySession.delete(alert.parentConversationId);
 
     scheduleAlertAutoDismiss(8500);
-    if (currentSnapshot) renderBannerDeck(currentSnapshot, { force: true });
+    if (currentSnapshot) renderBannerDeck(currentSnapshot); // unforced: keeps text being typed
     syncNativeBounds();
   }
 
@@ -930,7 +939,7 @@
     inp.placeholder = t('newTaskPlaceholder');
     inp.addEventListener('focus', () => postNative({ type: 'focusInput', active: true }));
     inp.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Enter' && !ev.isComposing) {
+      if (ev.key === 'Enter' && !ev.isComposing && ev.keyCode !== 229) {
         ev.preventDefault();
         startNewBackgroundTask(inp.value);
       } else if (ev.key === 'Escape') {
@@ -954,13 +963,14 @@
     const chips = document.createElement('div');
     chips.className = 'quick-chips';
     const presets = I18N.lang === 'zh'
-      ? ['总结最近改动', '跑测试并汇报结果', '检查未提交代码风险']
-      : ['Summarize recent changes', 'Run tests and report', 'Review uncommitted diff'];
-    for (const phrase of presets) {
+      ? [['总结改动', '总结最近改动'], ['跑测试', '跑测试并汇报结果'], ['检查代码', '检查未提交代码风险']]
+      : [['Summarize changes', 'Summarize recent changes'], ['Run tests', 'Run tests and report'], ['Review diff', 'Review uncommitted diff']];
+    for (const [label, phrase] of presets) {
       const chip = document.createElement('button');
       chip.type = 'button';
       chip.className = 'q-chip';
-      chip.textContent = phrase;
+      chip.textContent = label;
+      chip.title = phrase;
       chip.addEventListener('click', () => startNewBackgroundTask(phrase));
       chips.appendChild(chip);
     }
@@ -1034,7 +1044,7 @@
       return;
     }
 
-    const visibleItems = stackExpanded ? items.slice(0, 8) : items.slice(0, 3);
+    const visibleItems = stackExpanded ? items : items.slice(0, 3);
     if (!stackExpanded) {
       if (visibleItems.length === 2) bannerListEl.classList.add('has-depth-2');
       else if (visibleItems.length >= 3) bannerListEl.classList.add('has-depth-3');
@@ -1147,7 +1157,8 @@
           focusConversation(item.jumpId, item.parentId, item.title);
         });
 
-        actions.append(replyBtn, jumpBtn);
+        if (canUseAgent()) actions.append(replyBtn);
+        actions.append(jumpBtn);
 
         if (!stackExpanded) {
           const hideBtn = document.createElement('button');
@@ -1230,7 +1241,7 @@
         inp.placeholder = t('replyPlaceholder');
         inp.addEventListener('focus', () => postNative({ type: 'focusInput', active: true }));
         inp.addEventListener('keydown', (ev) => {
-          if (ev.key === 'Enter' && !ev.isComposing) {
+          if (ev.key === 'Enter' && !ev.isComposing && ev.keyCode !== 229) {
             ev.preventDefault();
             sendQuickReply(item, inp.value);
           } else if (ev.key === 'Escape') {
@@ -1534,6 +1545,7 @@
     }
     if (persist) {
       lastSyncedProfileScale = next;
+      scaleHoldUntil = Date.now() + 2000;
       clearTimeout(scaleSaveTimer);
       scaleSaveTimer = setTimeout(() => {
         apiPost('/api/interact', { action: 'set-scale', scale: next, conversationId: convId() }).catch(() => {});
@@ -1586,8 +1598,29 @@
     requestAnimationFrame(() => syncNativeBounds());
   }
 
+  function canUseAgent() {
+    return Boolean(currentSnapshot?.capabilities?.agentActions);
+  }
+
+  // Grey out controls that the local security settings would refuse anyway.
+  function updateCapabilityUI(snap) {
+    const canAct = canUseAgent();
+    for (const [el, key] of [[dockReplyEl, 'dockReplyTitle'], [btnStackNewEl, 'composeTabNew'], [miniComposeEl, 'miniComposeTitle']]) {
+      if (!el) continue;
+      el.disabled = !canAct;
+      el.title = t(canAct ? key : 'agentActionsDisabled');
+    }
+    const canTrack = Boolean(snap.capabilities?.transcriptMetrics);
+    chkSubagents.disabled = !canTrack;
+    chkSubagents.closest('label').title = canTrack ? '' : t('subagentsUnavailable');
+  }
+
   function openQuickCompose() {
     if (miniMode) setMiniMode(false);
+    if (!canUseAgent()) {
+      showToast(t('agentActionsDisabled'), 3200);
+      return;
+    }
     const items = buildBannerItems(currentSnapshot);
     const waiting = items.find((i) => i.status === 'waiting');
     if (waiting) {
@@ -1720,8 +1753,32 @@
     }
   }
 
+  // What the native panel needs to place the visible pet instead of its transparent window.
+  function measurePet() {
+    if (miniMode) {
+      const width = miniCapsuleEl?.offsetWidth || 0;
+      return width > 4 ? { miniHalf: Math.ceil(width / 2) } : {};
+    }
+    const hb = terrarium.getMainHitbox();
+    const bg = terrarium.getOverlayBackdropRect();
+    const stage = canvasEl.getBoundingClientRect();
+    const dock = codexDockEl.getBoundingClientRect();
+    if (stage.height < 4 || dock.height < 4) return {};
+    const companions = terrarium.companions.length > 0;
+    const headY = terrarium.getMainHeadY();
+    const headroom = companions ? Math.min(headY, stage.height * 0.36) : headY;
+    const top = Math.round(bg ? Math.min(headroom, bg.y) : headroom);
+    document.documentElement.style.setProperty('--pet-headroom', `${top}px`);
+    return {
+      bodyHalf: Math.ceil(Math.max(hb.w, dock.width, bg?.w || 0, companions ? stage.width - 12 : 0) / 2),
+      coreHeight: Math.round(dock.bottom - stage.top) + 10,
+      headroom: top,
+    };
+  }
+
   function syncNativeBounds(extra = {}) {
     if (!isOverlay) return;
+    const petMetrics = measurePet();
     const sum = currentSnapshot?.sessionSummary || { waiting: 0 };
     const hasUrgentAlert = Boolean(
       (activeAlert && (activeAlert.kind === 'waiting' || activeAlert.kind === 'error')) ||
@@ -1733,6 +1790,7 @@
       mini: miniMode,
       hasUrgentAlert,
       rects: computeInteractiveRects(),
+      ...petMetrics,
       ...extra,
     });
   }
@@ -1788,9 +1846,18 @@
       dockActivityEl.title = `${t('dockJumpTitle')} (${summaryLabel})`;
     }
 
-    if (bannerSnoozed && (sum.running > 0 || sum.waiting > 0)) {
+    // A hidden banner returns only when something new starts running or waiting.
+    const busyCount = (sum.running || 0) + (sum.waiting || 0);
+    if (bannerSnoozed && busyCount > lastBusyCount) {
       bannerSnoozed = false;
       peekActive = false;
+    }
+    lastBusyCount = busyCount;
+
+    // "Error" and "needs input" are over once their session is running again.
+    if (isPersistentAlert(activeAlert)) {
+      const sess = (snap.sessions || []).find((s) => s.id === activeAlert.conversationId);
+      if (sess?.status === 'running') clearActiveAlert();
     }
 
     // Expire old optimistic states
@@ -1805,6 +1872,7 @@
       lastSeenAlertId = newestAlert?.id || 0;
       alertsBootstrapped = true;
     } else if (newestAlert && newestAlert.id > lastSeenAlertId) {
+      const freshAlerts = snap.alerts.filter((a) => a.id > lastSeenAlertId).reverse(); // oldest first
       lastSeenAlertId = newestAlert.id;
       if (!stackExpanded) {
         unreadAlertKind = newestAlert.kind || 'completed';
@@ -1816,9 +1884,10 @@
       const animMap = { completed: 'jumping', waiting: 'waving', error: 'failed', subagent: 'waving' };
       terrarium.triggerTransient(animMap[newestAlert.kind] || 'waving', 3.2, '');
       playAlertChime(newestAlert.kind);
-      promoteAlertBanner(newestAlert);
+      for (const alert of freshAlerts) promoteAlertBanner(alert);
     }
 
+    updateCapabilityUI(snap);
     renderBannerDeck(snap);
     renderMiniCapsule(snap);
     updateContextSenseUI(snap);
@@ -1831,7 +1900,7 @@
       } else {
         updateScaleControlsUI(currentScale);
       }
-    } else if (Math.abs(profileScale - lastSyncedProfileScale) >= 0.015) {
+    } else if (Date.now() >= scaleHoldUntil && Math.abs(profileScale - lastSyncedProfileScale) >= 0.015) {
       lastSyncedProfileScale = profileScale;
       applyPetScale(profileScale, { notifyNative: isOverlay });
     }
@@ -1853,6 +1922,7 @@
       scene: effectiveScene,
       overlayBackdrop: overlayBackdropOn,
       showSubagents: snap.profile?.showSubagents !== false,
+      subagentsAvailable: Boolean(snap.capabilities?.transcriptMetrics),
       hasCompanions: companions.length > 0,
       pets: (snap.pets || []).map((p) => ({
         id: p.id,
@@ -1981,6 +2051,22 @@
     });
   });
 
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // Embedded panes may lack clipboard permission; a selected field still copies on a click.
+      const field = document.createElement('textarea');
+      field.value = text;
+      field.style.cssText = 'position:fixed;opacity:0';
+      document.body.appendChild(field);
+      field.select();
+      const copied = document.execCommand('copy');
+      field.remove();
+      if (!copied) throw new Error('Copy blocked');
+    }
+  }
+
   async function triggerHatch() {
     const desc = hatchInputEl.value.trim() || 'cute cyberpunk pixel shiba wearing sunglasses';
     const prompt = `Use the hatch-pet skill to hatch a new custom companion pet for AGY Pet: "${desc}"`;
@@ -1993,14 +2079,14 @@
       } catch {}
     }
     try {
-      await navigator.clipboard.writeText(prompt);
+      await copyText(prompt);
       showToast(t('toastHatchCopied'), 2600);
     } catch { showToast(t('hatchCopyFailed'), 3200); }
   }
 
   $('btn-do-hatch').addEventListener('click', triggerHatch);
   hatchInputEl.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.isComposing) {
+    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       triggerHatch();
     }
@@ -2224,7 +2310,7 @@
     });
     if (importPngNameEl) {
       importPngNameEl.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' && !e.isComposing) {
+        if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
           e.preventDefault();
           importPngFileEl.click();
         }
@@ -2298,11 +2384,16 @@
 
   if (btnOverlay) {
     btnOverlay.addEventListener('click', async () => {
+      btnOverlay.disabled = true; // starting compiles the overlay, which takes a moment
       try {
         const res = await apiPost('/api/overlay/toggle', { lang: I18N.lang });
         updateOverlayBtn(res);
-        showToast(res.running ? t('toastOverlayOn') : t('toastOverlayOff'), 2600);
-      } catch {}
+        showToast(t(res.error ? 'toastOverlayFailed' : (res.running ? 'toastOverlayOn' : 'toastOverlayOff')), 2600);
+      } catch {
+        showToast(t('toastOverlayFailed'), 2600);
+      } finally {
+        btnOverlay.disabled = false;
+      }
     });
   }
 
@@ -2355,6 +2446,19 @@
       },
       openQuickCompose() {
         openQuickCompose();
+      },
+      setPetLayout(shift, flipped, animate) {
+        const root = document.documentElement;
+        root.classList.toggle('pet-sliding', Boolean(animate));
+        root.classList.toggle('banners-below', Boolean(flipped));
+        root.style.setProperty('--pet-shift', `${Number(shift) || 0}px`);
+        requestAnimationFrame(() => syncNativeBounds());
+        if (animate) {
+          setTimeout(() => {
+            root.classList.remove('pet-sliding');
+            syncNativeBounds();
+          }, 260);
+        }
       },
       syncBounds() {
         terrarium.resize();

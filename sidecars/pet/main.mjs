@@ -3,7 +3,7 @@
  *
  * 100% official Antigravity Sidecar Web UI (zero host patching):
  * - Auto-discovers Codex Pets (~/.codex/pets/*), hatched Antigravity pets, and built-in original pixel pets
- * - Reads live agent lifecycle from hook_state.json + transcript.jsonl + native swarm members.json
+ * - Reads live agent lifecycle from hook_events/ + transcript.jsonl + native swarm members.json
  * - Tracks multi-agent subagents & swarm workers so each spawns its own pet (click -> toggleConversation)
  * - Persists XP, level, affinity, treats fed, active pet, and scene preference in PLUGIN_DATA
  */
@@ -11,6 +11,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { authenticated, safeImage, imageSignature, localServiceURL, within, readContainedFile, readContainedSnapshot, sanitizeProfile, validAgentInput, validProjectId } from './security.mjs';
+import { readHookRecords } from './hook-records.mjs';
 import {
   cpSync,
   existsSync,
@@ -37,11 +38,20 @@ const BIND_HOST = '127.0.0.1';
 
 const PORT = Number.parseInt(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || process.env.PORT || '0', 10);
 const UI_TOKEN = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '';
-// Environment-only opt-ins: an authenticated HTTP client cannot enable these.
-const ENABLE_TRANSCRIPTS = process.env.AGY_PET_ENABLE_TRANSCRIPTS === '1';
-const ENABLE_AGENT_ACTIONS = process.env.AGY_PET_ENABLE_AGENT_ACTIONS === '1';
-const SHOW_SESSION_TITLES = process.env.AGY_PET_SHOW_SESSION_TITLES === '1';
-const ENABLE_HOST_SDK = process.env.AGY_PET_ENABLE_HOST_SDK === '1';
+const DATA_DIR = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR
+  ? resolve(process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR)
+  : join(HOME_DIR, '.gemini', 'antigravity', 'sidecar_data', 'agy-pet', 'pet', 'data');
+// Opt-ins come from the environment or a hand-edited opt-ins.json, read once at startup.
+// No HTTP route writes that file, so an authenticated HTTP client cannot enable these.
+const LOCAL_OPT_INS = (() => {
+  try { return JSON.parse(readContainedFile(DATA_DIR, join(DATA_DIR, 'opt-ins.json'), 4096).toString('utf8')) || {}; }
+  catch { return {}; }
+})();
+const optedIn = (name) => (process.env[name] ?? LOCAL_OPT_INS[name]) === '1';
+const ENABLE_TRANSCRIPTS = optedIn('AGY_PET_ENABLE_TRANSCRIPTS');
+const ENABLE_AGENT_ACTIONS = optedIn('AGY_PET_ENABLE_AGENT_ACTIONS');
+const SHOW_SESSION_TITLES = optedIn('AGY_PET_SHOW_SESSION_TITLES');
+const ENABLE_HOST_SDK = optedIn('AGY_PET_ENABLE_HOST_SDK');
 const HOST_READ_TOKEN = randomBytes(32).toString('hex');
 const ID_RE = /^[0-9a-f-]{8,128}$/i;
 let ACTIVE_PORT = PORT;
@@ -132,9 +142,7 @@ function migrateLegacyDataIfNeeded(targetDir) {
 }
 
 function getPersistentDataDir() {
-  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR
-    ? resolve(process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR)
-    : join(HOME_DIR, '.gemini', 'antigravity', 'sidecar_data', 'agy-pet', 'pet', 'data');
+  const dir = DATA_DIR;
   try {
     mkdirSync(dir, { recursive: true });
     migrateLegacyDataIfNeeded(dir);
@@ -339,7 +347,7 @@ function discoverAllPets() {
         spriteVersion,
         gazeAnchor: meta.gazeAnchor || { x: 0.5, y: 0.3 },
         animation: meta.animation || null,
-        sheetUrl: `/api/pets/sheet?id=${encodeURIComponent(id)}`,
+        sheetUrl: `/api/pets/sheet?id=${encodeURIComponent(id)}&v=${Math.round(statSync(sheetPath).mtimeMs)}`,
         accent: source === 'codex' ? '#8b5cf6' : (isSingleImage ? '#ec4899' : '#10b981'),
       };
       nextMap.set(id, { rootDir, dir: petDir, sheetPath, item });
@@ -390,7 +398,9 @@ function parseTranscriptState(convId) {
   if (!snapshot) return null;
   const { bytes, stat: st } = snapshot;
   const cached = transcriptCache.get(convId);
-  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached.parsed;
+  // The mood also depends on the transcript's age, so refresh it until it has settled.
+  const moodFresh = cached && (cached.parsedAt - st.mtimeMs > 45000 || Date.now() - cached.parsedAt < 5000);
+  if (moodFresh && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached.parsed;
 
   let mood = 'idle';
   let activity = '';
@@ -531,47 +541,16 @@ function parseTranscriptState(convId) {
     updatedAt: lastUpdatedMs,
     subagents: [...subagents.values()].slice(-6),
   };
-  transcriptCache.set(convId, { mtimeMs: st.mtimeMs, size: st.size, parsed });
+  transcriptCache.set(convId, { mtimeMs: st.mtimeMs, size: st.size, parsedAt: Date.now(), parsed });
   while (transcriptCache.size > 64) transcriptCache.delete(transcriptCache.keys().next().value);
   return parsed;
-}
-
-function readLatestHookState(convId) {
-  let best = null;
-  for (const dir of getHookDataDirs()) {
-    const file = join(dir, 'hook_state.json');
-    try {
-      const bytes = readContainedFile(dir, file, 256 * 1024);
-      if (!bytes) continue;
-      const store = JSON.parse(bytes.toString('utf8'));
-      const rec = store?.conversations?.[convId];
-      if (rec && (!best || (rec.updatedAt || 0) > (best.updatedAt || 0))) {
-        best = rec;
-      }
-    } catch {
-      // ignore
-    }
-  }
-  return best;
 }
 
 function readAllHookStates() {
   const merged = new Map();
   for (const dir of getHookDataDirs()) {
-    const file = join(dir, 'hook_state.json');
-    try {
-      const bytes = readContainedFile(dir, file, 256 * 1024);
-      if (!bytes) continue;
-      const store = JSON.parse(bytes.toString('utf8'));
-      for (const [cid, rec] of Object.entries(store?.conversations || {})) {
-        if (!ID_RE.test(cid) || !rec) continue;
-        const prev = merged.get(cid);
-        if (!prev || (rec.updatedAt || 0) > (prev.updatedAt || 0)) {
-          merged.set(cid, rec);
-        }
-      }
-    } catch {
-      // ignore
+    for (const [cid, rec] of readHookRecords(dir)) {
+      if (!(merged.get(cid)?.updatedAt >= rec.updatedAt)) merged.set(cid, rec);
     }
   }
   return merged;
@@ -580,9 +559,13 @@ function readAllHookStates() {
 // ---------------------------------------------------------------------------
 // Official ConversationService Multi-Session Tracker + Codex-Style Alerts
 // ---------------------------------------------------------------------------
-let lsConvCache = { ts: 0, list: [] };
+// observedAt is when the request behind this list was sent, receivedAt when it was answered.
+let lsConvCache = { observedAt: 0, receivedAt: 0, list: [] };
+let lsNextRequestAt = 0;
+const LS_TIMEOUT_MS = 20000;
+const LS_STALE_MS = 45000; // longer than one slow request plus the pause after it
 let alertsSeeded = false;
-const prevSessionSnapshot = new Map(); // convId -> { running, waiting, subIds: Set }
+const prevSessionSnapshot = new Map(); // convId -> { running, waiting, subIds: Set, repliedAt }
 const recentAlerts = []; // [{ id, ts, kind, conversationId, parentConversationId?, title, text }]
 let alertSeq = 1;
 
@@ -591,16 +574,38 @@ function pushAlert(alert) {
   if (recentAlerts.length > 12) recentAlerts.length = 12;
 }
 
+let lsStatus = '';
+function logLsStatus(status) { // only changes, never response contents or credentials
+  if (status !== lsStatus) console.log(`[agy-pet] session list: ${status}`);
+  lsStatus = status;
+}
+
+// Listing can take seconds with a long history, so pollers share one request and
+// get the previous list meanwhile. Only the first load waits, and only briefly.
+let lsInFlight = null;
 async function fetchLsConversations() {
-  const now = Date.now();
-  if (now - lsConvCache.ts < 1200 && lsConvCache.list.length > 0) {
-    return lsConvCache.list;
+  if (!lsInFlight && Date.now() >= lsNextRequestAt) {
+    const startedAt = Date.now();
+    lsInFlight = requestLsConversations().finally(() => {
+      lsInFlight = null;
+      // Rest at least as long as the request took, so a busy service is never kept busy by us.
+      lsNextRequestAt = Date.now() + Math.max(1200, Date.now() - startedAt);
+    });
   }
+  if (!lsInFlight || lsConvCache.list.length > 0) return lsConvCache.list;
+  return Promise.race([lsInFlight, new Promise((done) => setTimeout(done, 900, lsConvCache.list))]);
+}
+
+async function requestLsConversations() {
   const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
   const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
   const serviceURL = localServiceURL(lsAddr);
-  if (!serviceURL || !csrf) return [];
+  if (!serviceURL || !csrf) {
+    if (lsAddr) logLsStatus(serviceURL ? 'no service credential' : 'service address is not loopback');
+    return [];
+  }
 
+  const observedAt = Date.now();
   try {
     const payload = JSON.stringify({ pageSize: 12, includeArchived: false });
     const data = await new Promise((resolveData, rejectData) => {
@@ -608,7 +613,7 @@ async function fetchLsConversations() {
         'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload),
         'Connect-Protocol-Version': '1', 'x-antigravity-csrf-token': csrf,
       } }, res => {
-        if (res.statusCode !== 200) { res.destroy(); rejectData(new Error('Local service rejected request')); return; }
+        if (res.statusCode !== 200) { res.destroy(); rejectData(new Error(`Local service answered ${res.statusCode}`)); return; }
         let total = 0;
         const chunks = [];
         res.on('data', chunk => {
@@ -622,20 +627,22 @@ async function fetchLsConversations() {
           catch (err) { rejectData(err); }
         });
       });
-      const timer = setTimeout(() => req.destroy(new Error('Local service timeout')), 900);
+      const timer = setTimeout(() => req.destroy(new Error('Local service timeout')), LS_TIMEOUT_MS);
       req.on('close', () => clearTimeout(timer));
       req.on('error', rejectData);
       req.end(payload);
     });
     const convs = (Array.isArray(data?.conversations) ? data.conversations : []).filter(c => typeof c?.id === 'string' && ID_RE.test(c.id)).slice(0, 12).map(c => ({
       id: c.id,
-      annotations: { title: SHOW_SESSION_TITLES ? String(c.annotations?.title || '').slice(0, 160) : '' },
+      annotations: { title: SHOW_SESSION_TITLES ? String(c.annotations?.title || c.state?.summary || '').slice(0, 160) : '' },
       metadata: { projectId: ENABLE_AGENT_ACTIONS ? String(c.metadata?.projectId || '') : '' },
       state: { runState: c.state?.runState, updateTime: c.state?.updateTime },
     }));
-    lsConvCache = { ts: now, list: convs };
+    lsConvCache = { observedAt, receivedAt: Date.now(), list: convs };
+    logLsStatus('ok');
     return convs;
-  } catch {
+  } catch (err) {
+    logLsStatus(err instanceof SyntaxError ? 'invalid response' : err.message);
     return lsConvCache.list;
   }
 }
@@ -644,6 +651,9 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
   const now = Date.now();
   const hookMap = readAllHookStates();
   const lsList = await fetchLsConversations();
+  const { observedAt, receivedAt } = lsConvCache;
+  // If the service stops answering, its last rows are only good for titles; hooks take over the status.
+  const lsFresh = now - receivedAt < LS_STALE_MS;
 
   const rawItems = [];
   const seenIds = new Set();
@@ -655,13 +665,14 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
       id: c.id,
       title: c.annotations?.title || `Session ${c.id.slice(0, 6)}`,
       projectId: c.metadata?.projectId || '',
+      fromService: true,
       runState: c.state?.runState || 'RUN_STATE_IDLE',
       updateTimeMs: c.state?.updateTime ? Date.parse(c.state.updateTime) || 0 : 0,
     });
   }
 
-  // Fallback for standalone mode / brand-new hook sessions not yet in cached ListConversations
-  if (rawItems.length === 0) {
+  // Fallback for standalone mode or an unreachable service
+  if (rawItems.length === 0 || !lsFresh) {
     for (const [cid, rec] of hookMap.entries()) {
       if (seenIds.has(cid)) continue;
       seenIds.add(cid);
@@ -669,10 +680,11 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
         id: cid,
         title: `Session ${cid.slice(0, 8)}`,
         projectId: '',
-        runState: (now - (rec.updatedAt || 0) < 12000 && rec.lastEvent !== 'Stop') ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE',
+        runState: 'RUN_STATE_IDLE', // the hook record below decides
         updateTimeMs: rec.updatedAt || 0,
       });
     }
+    rawItems.sort((a, b) => b.updateTimeMs - a.updateTimeMs);
   }
 
   const sessions = [];
@@ -680,14 +692,17 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
   let waitingCount = 0;
   let subagentsRunningCount = 0;
 
-  for (const item of rawItems.slice(0, 10)) {
+  const tracked = rawItems.slice(0, 12);
+  for (const item of tracked) {
     const tr = parseTranscriptState(item.id);
     const hk = hookMap.get(item.id);
     const hkAge = hk ? now - (hk.updatedAt || 0) : Infinity;
     const trAge = tr ? now - (tr.updatedAt || 0) : Infinity;
 
     const hookRunning = Boolean(hk && hkAge < 15000 && hk.lastEvent !== 'Stop');
-    const lsRunning = item.runState === 'RUN_STATE_RUNNING' || item.runState === 'RUN_STATE_CANCELLING';
+    // A row from before a Stop hook is outdated if no newer one arrived within 10 s.
+    const stoppedSince = hk?.lastEvent === 'Stop' && hk.updatedAt > observedAt && hkAge > 10000;
+    const lsRunning = lsFresh && !stoppedSince && (item.runState === 'RUN_STATE_RUNNING' || item.runState === 'RUN_STATE_CANCELLING');
     const running = lsRunning || hookRunning;
     const waiting = Boolean(tr?.waitingForUser && (running || trAge < 180000));
 
@@ -707,7 +722,7 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
 
     const updatedAt = Math.max(item.updateTimeMs || 0, hk?.updatedAt || 0, tr?.updatedAt || 0);
     const completedRecent = !running && (
-      (hk?.lastEvent === 'Stop' && hkAge < 180000) ||
+      (hk?.lastEvent === 'Stop' && hk.mood !== 'failed' && hkAge < 180000) ||
       (!hk && trAge < 90000 && (tr?.stepCount || 0) > 0)
     );
     const hasError = mood === 'failed' && Math.min(hkAge, trAge) < 60000;
@@ -754,21 +769,24 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
     // Detect live Codex-style transitions!
     const prev = prevSessionSnapshot.get(item.id);
     const curSubIds = new Set(subList.map((s) => s.conversationId));
+    // A turn ends only on evidence newer than the last reply: a current service row or a Stop hook.
+    // Hook silence alone can just be a slow tool.
+    const repliedAt = prev?.repliedAt || 0;
+    const settled = (item.fromService && lsFresh && observedAt > repliedAt) ||
+      (hk?.lastEvent === 'Stop' && hk.updatedAt > repliedAt);
     if (alertsSeeded && prev) {
-      if (prev.running && !running) {
+      if (prev.running && !running && settled) {
         if (hasError) {
           pushAlert({
             kind: 'error',
             conversationId: item.id,
             title: item.title,
-            text: activity || '执行遇到报错',
           });
         } else {
           pushAlert({
             kind: 'completed',
             conversationId: item.id,
             title: item.title,
-            text: 'Task completed!',
           });
         }
       } else if (!prev.waiting && waiting) {
@@ -776,7 +794,6 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
           kind: 'waiting',
           conversationId: item.id,
           title: item.title,
-          text: '等待你的确认或回复',
         });
       }
       for (const s of subList) {
@@ -786,12 +803,11 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
             conversationId: s.conversationId,
             parentConversationId: item.id,
             title: s.role,
-            text: `子 Agent 已加入 · ${item.title}`,
           });
         }
       }
     }
-    prevSessionSnapshot.set(item.id, { running, waiting, subIds: curSubIds });
+    prevSessionSnapshot.set(item.id, { running: running || Boolean(prev?.running && !settled), waiting, subIds: curSubIds, repliedAt });
 
     sessions.push({
       id: item.id,
@@ -822,9 +838,9 @@ async function buildMultiSessionsState(focusConvId, showSubagents = true) {
   });
 
   return {
-    sessions: sessions.slice(0, 8),
+    sessions,
     summary: {
-      total: rawItems.length,
+      total: sessions.length,
       running: runningCount,
       waiting: waitingCount,
       subagentsRunning: subagentsRunningCount,
@@ -978,7 +994,7 @@ async function buildLiveSnapshot(convId) {
   }
 
   const transcript = effectiveConvId ? parseTranscriptState(effectiveConvId) : null;
-  const hookState = effectiveConvId ? readLatestHookState(effectiveConvId) : null;
+  const hookState = effectiveConvId ? readAllHookStates().get(effectiveConvId) : null;
   const focusedSession = multi.sessions.find((s) => s.id === effectiveConvId);
 
   // Merge hook state + transcript + live ConversationService runState
@@ -1018,31 +1034,35 @@ async function buildLiveSnapshot(convId) {
 
   // Award real coding XP when new steps land in this conversation!
   if (effectiveConvId && transcript && transcript.stepCount > 0) {
-    const seenMap = new Map(profile.seenStepCount);
+    // Re-read: a click may have changed the profile while the session list was loading.
+    const latest = readProfile();
+    const seenMap = new Map(latest.seenStepCount);
     const hasSeen = seenMap.has(effectiveConvId);
     const prevSteps = seenMap.get(effectiveConvId) || 0;
     if (!hasSeen) {
       const initDelta = trAge <= 120000 ? Math.min(12, transcript.stepCount) : 0;
-      if (initDelta > 0) profile.xp = (profile.xp || 0) + initDelta * 6;
+      if (initDelta > 0) latest.xp += initDelta * 6;
       seenMap.set(effectiveConvId, transcript.stepCount);
-      profile.seenStepCount = [...seenMap].slice(-512);
+      latest.seenStepCount = [...seenMap].slice(-512);
       try {
-        writeProfile(profile);
+        writeProfile(latest);
       } catch {
         // ignore
       }
     } else if (transcript.stepCount > prevSteps) {
       const delta = Math.min(50, transcript.stepCount - prevSteps);
-      profile.xp = (profile.xp || 0) + delta * 6;
+      latest.xp += delta * 6;
       seenMap.set(effectiveConvId, transcript.stepCount);
-      profile.seenStepCount = [...seenMap].slice(-512);
+      latest.seenStepCount = [...seenMap].slice(-512);
       try {
-        writeProfile(profile);
+        writeProfile(latest);
       } catch {
         // ignore
       }
     }
   }
+
+  profile.xp = readProfile().xp;
 
   const companions = (profile.showSubagents !== false && focusedSession?.subagents)
     ? focusedSession.subagents
@@ -1054,7 +1074,7 @@ async function buildLiveSnapshot(convId) {
 
   return {
     conversationId: effectiveConvId || null,
-    capabilities: { transcriptMetrics: ENABLE_TRANSCRIPTS, agentActions: ENABLE_AGENT_ACTIONS, sessionTitles: SHOW_SESSION_TITLES },
+    capabilities: { transcriptMetrics: ENABLE_TRANSCRIPTS, agentActions: ENABLE_AGENT_ACTIONS, sessionTitles: SHOW_SESSION_TITLES, hostSdk: ENABLE_HOST_SDK },
     mood,
     activity,
     stats: {
@@ -1091,21 +1111,7 @@ async function buildLiveSnapshot(convId) {
 // Active Conversation Auto-Resolution (for frameless floating overlay mode)
 // ---------------------------------------------------------------------------
 function resolveActiveConversationId() {
-  const recs = [];
-  for (const dir of getHookDataDirs()) {
-    const file = join(dir, 'hook_state.json');
-    try {
-      const bytes = readContainedFile(dir, file, 256 * 1024);
-      if (!bytes) continue;
-      const store = JSON.parse(bytes.toString('utf8'));
-      for (const [cid, rec] of Object.entries(store?.conversations || {})) {
-        if (!ID_RE.test(cid)) continue;
-        recs.push({ cid, updatedAt: Number(rec?.updatedAt || 0) });
-      }
-    } catch {
-      // ignore
-    }
-  }
+  const recs = [...readAllHookStates()].map(([cid, rec]) => ({ cid, updatedAt: rec.updatedAt }));
   recs.sort((a, b) => b.updatedAt - a.updatedAt);
 
   // If newest hook entry is a subagent of a recently active parent, follow the parent
@@ -1207,13 +1213,14 @@ function getOverlayStatus() {
   };
 }
 
-function startOverlay(lang = 'zh') {
+function startOverlay(lang) {
   if (isOverlayRunning()) return getOverlayStatus();
   if (!UI_TOKEN.trim()) return { ...getOverlayStatus(), error: 'Authentication unavailable' };
   const build = ensureOverlayBinary();
   if (!build) return { ...getOverlayStatus(), error: 'Overlay binary unavailable' };
 
-  const safeLang = lang === 'en' ? 'en' : 'zh';
+  const systemLang = Intl.DateTimeFormat().resolvedOptions().locale.startsWith('zh') ? 'zh' : 'en';
+  const safeLang = lang === 'en' || lang === 'zh' ? lang : (readProfile().overlayLang || systemLang);
   const qs = new URLSearchParams({ overlay: '1', lang: safeLang });
   const token = randomBytes(32).toString('hex');
   const overlayUrl = `http://${BIND_HOST}:${ACTIVE_PORT}/?${qs.toString()}`;
@@ -1232,8 +1239,13 @@ function startOverlay(lang = 'zh') {
   overlayToken = token;
   overlayReadToken = randomBytes(32).toString('hex');
   overlayBuildDir = build.dir;
-  const cleanup = () => {
+  const cleanup = (code) => {
     cleanOverlayBuild(build.dir);
+    if (code === 10) { // "Quit Floating Pet" in its menu
+      const profile = readProfile();
+      profile.overlayAutoStart = false;
+      try { writeProfile(profile); } catch {}
+    }
     if (overlayChild === child) { overlayChild = null; overlayToken = ''; overlayReadToken = ''; overlayBuildDir = null; }
   };
   child.once('exit', cleanup);
@@ -1243,6 +1255,7 @@ function startOverlay(lang = 'zh') {
 
   const profile = readProfile();
   profile.overlayAutoStart = true;
+  profile.overlayLang = safeLang;
   try { writeProfile(profile); } catch {}
   return getOverlayStatus();
 }
@@ -1667,9 +1680,9 @@ const server = createServer(async (req, res) => {
       }
       execAgentApi(['send-message', targetId, message], { projectId: projectId || undefined });
       // Invalidate LS cache & optimistically mark running so UI updates immediately
-      lsConvCache.ts = 0;
+      lsNextRequestAt = 0;
       const prev = prevSessionSnapshot.get(targetId);
-      prevSessionSnapshot.set(targetId, { running: true, waiting: false, subIds: prev?.subIds || new Set() });
+      prevSessionSnapshot.set(targetId, { running: true, waiting: false, subIds: prev?.subIds || new Set(), repliedAt: Date.now() });
       sendJson(res, 200, { ok: true });
       return;
     }
@@ -1690,7 +1703,7 @@ const server = createServer(async (req, res) => {
       if (title) args.push(`--title=${title.slice(0, 80)}`);
       args.push(message);
       execAgentApi(args, { projectId: projectId || undefined });
-      lsConvCache.ts = 0;
+      lsNextRequestAt = 0;
       sendJson(res, 200, { ok: true });
       return;
     }
@@ -1738,12 +1751,12 @@ const server = createServer(async (req, res) => {
     }
     if (req.method === 'POST' && pathname === '/api/overlay/toggle') {
       const data = await readJsonBody(req);
-      sendJson(res, 200, isOverlayRunning() ? stopOverlay(true) : startOverlay(data.lang || 'zh'));
+      sendJson(res, 200, isOverlayRunning() ? stopOverlay(true) : startOverlay(data.lang));
       return;
     }
     if (req.method === 'POST' && pathname === '/api/overlay/start') {
       const data = await readJsonBody(req);
-      sendJson(res, 200, startOverlay(data.lang || 'zh'));
+      sendJson(res, 200, startOverlay(data.lang));
       return;
     }
     if (req.method === 'POST' && pathname === '/api/overlay/stop') {
@@ -1806,6 +1819,6 @@ server.listen(PORT, BIND_HOST, () => {
     process.env.ANTIGRAVITY_PET_NO_AUTO_OVERLAY !== '1' &&
     readProfile().overlayAutoStart === true
   ) {
-    startOverlay('zh');
+    startOverlay();
   }
 });

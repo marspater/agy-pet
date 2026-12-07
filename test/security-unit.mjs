@@ -50,7 +50,8 @@ test('upload checks declared image signature', () => {
 test('credentials may target only numeric loopback and explicit port', () => {
   assert.equal(localServiceURL('127.0.0.1:3456').hostname,'127.0.0.1');
   assert.equal(localServiceURL('[::1]:3456').hostname,'[::1]');
-  for (const v of ['example.com:80','localhost:80','127.0.0.1:99999','127.0.0.1:80@other.test','127.0.0.1:80/path','127.0.0.1','127.0.0.1:80?x=1']) assert.equal(localServiceURL(v),null);
+  assert.equal(localServiceURL('localhost:3456').hostname,'127.0.0.1');
+  for (const v of ['example.com:80','localhost','localhost.example.com:80','localhost:80@other.test','localhost:80/path','127.0.0.1:99999','127.0.0.1:80@other.test','127.0.0.1:80/path','127.0.0.1','127.0.0.1:80?x=1']) assert.equal(localServiceURL(v),null);
 });
 
 test('descriptor reader bounds file bytes and rejects directory and outside root', () => {
